@@ -59,6 +59,7 @@ namespace proxy {
         void on_upstream_body(std::string data, bool last);
         void on_upstream_error(UpstreamError error);
         void invalidate_after_unsafe(const http::Response& resp);
+        bool serve_stale_after_error(std::string_view reason);
         std::string_view cache_status_for_miss() const;
         void serve_entry(const cache::EntryPtr& entry, std::string_view cache_status);
 

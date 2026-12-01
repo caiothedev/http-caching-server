@@ -7,6 +7,7 @@ using namespace std::chrono_literals;
 using cache::Clock;
 using cache::HttpCache;
 using cache::LookupStatus;
+using cache::Seconds;
 
 namespace {
 
@@ -289,4 +290,37 @@ TEST_CASE("conditional requests are detected", "[http-cache]") {
     CHECK_FALSE(cache::is_conditional(req));
     req.headers.add("If-None-Match", "\"v1\"");
     CHECK(cache::is_conditional(req));
+}
+
+TEST_CASE("stale entries may be served when the origin fails", "[http-cache]") {
+    HttpCache cache;
+    auto req = get_request();
+    const Seconds window{3600};
+
+    auto store = [&](const std::string& cc) {
+        cache.invalidate(kKey);
+        auto stored = cache.store(kKey, req, ok_response(cc), kT0, kT0);
+        REQUIRE(stored);
+        return stored;
+    };
+
+    auto plain = store("max-age=60");
+    CHECK(cache::may_serve_stale_on_error(*plain, req, kT0 + 120s, window));
+    CHECK(cache::may_serve_stale_on_error(*plain, req, kT0 + 60s + window, window));
+    CHECK_FALSE(cache::may_serve_stale_on_error(*plain, req, kT0 + 61s + window, window));
+    CHECK_FALSE(cache::may_serve_stale_on_error(*plain, req, kT0 + 120s, Seconds{0}));
+
+    auto no_cache_req = req;
+    no_cache_req.headers.add("Cache-Control", "no-cache");
+    CHECK_FALSE(cache::may_serve_stale_on_error(*plain, no_cache_req, kT0 + 120s, window));
+    auto pragma_req = req;
+    pragma_req.headers.add("Pragma", "no-cache");
+    CHECK_FALSE(cache::may_serve_stale_on_error(*plain, pragma_req, kT0 + 120s, window));
+
+    for (auto cc : {"max-age=60, must-revalidate", "max-age=60, proxy-revalidate", "s-maxage=60",
+                    "max-age=60, no-cache"}) {
+        INFO(cc);
+        auto entry = store(cc);
+        CHECK_FALSE(cache::may_serve_stale_on_error(*entry, req, kT0 + 120s, window));
+    }
 }

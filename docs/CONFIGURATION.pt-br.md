@@ -42,6 +42,7 @@ Opções que recebem um valor aceitam as duas formas:
 | `--max-connections N` | `16` | 1–1024 | Máximo de conexões simultâneas de clientes, incluindo túneis CONNECT. |
 | `--max-body MB` | `8` | 1–128 MiB | Tamanho máximo individual de corpos de requisições/respostas. O produto deste valor por `--max-connections` não pode exceder 128 MiB. |
 | `--no-cache` | desabilitado | flag | Desabilita consulta e armazenamento em cache; as requisições são encaminhadas. |
+| `--max-stale-on-error SEC` | `86400` | 0–31.536.000 segundos | Quanto além do tempo de frescor uma resposta do cache ainda pode ser entregue quando a origem falha ou responde `5xx`. `0` desativa a entrega de respostas obsoletas em erros. |
 | `--timeout SEC` | `30` | 1–3600 segundos | Duração total máxima e período máximo de inatividade da troca com a origem; ambos usam este valor. |
 | `--idle-timeout SEC` | `60` | 1–3600 segundos | Timeout de inatividade da conexão keep-alive do cliente. |
 | `--tunnel-timeout SEC` | `300` | 1–86400 segundos | Timeout de inatividade do túnel CONNECT. |

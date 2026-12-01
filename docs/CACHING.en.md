@@ -94,6 +94,8 @@ If the origin returns `304 Not Modified`, the proxy merges the applicable respon
 
 If the origin returns a new response, that response is evaluated for storage and replaces or invalidates the stale entry as appropriate.
 
+If the origin cannot be reached (resolution or connection failure, timeout, invalid response) or answers with a `5xx` status, the proxy serves the stale entry instead, with `X-Cache: STALE` and the current `Age` (RFC 9111 §4.2.4 and §4.3.3). This never happens when the stored response carries `must-revalidate`, `proxy-revalidate`, `s-maxage` or `no-cache`, when the request carries `no-cache` (or `Pragma: no-cache`), when the entry is more than `--max-stale-on-error` seconds past its freshness lifetime (default 86400; `0` disables the feature), or once part of a new response has already been streamed to the client. Each use is counted in the `stale_on_error` statistic.
+
 ## 8. Invalidation
 
 After a successful unsafe request (a method other than `GET` or `HEAD`, with a response status below `400`), the proxy invalidates:
@@ -120,14 +122,16 @@ Responses that are still arriving when their headers are processed are streamed 
 | `X-Cache` | `HIT` | A fresh stored response was served without contacting the origin. |
 | `X-Cache` | `MISS` | The request was fetched from the origin; storage is attempted when caching is enabled. |
 | `X-Cache` | `REVALIDATED` | A stale entry was validated by the origin with `304 Not Modified`. |
+| `X-Cache` | `STALE` | A stale entry was served because the origin failed or answered `5xx`. |
 | `Age` | seconds | Current calculated age of a response served from the cache. |
 
-Responses to methods other than `GET` do not receive an `X-Cache` header. A `MISS` does not guarantee that the response was stored.
+A `HEAD` request is answered from a fresh stored `GET` response (`X-Cache: HIT`, with the stored body's `Content-Length`); otherwise it is forwarded and never stored. Other responses to methods other than `GET` do not receive an `X-Cache` header. A `MISS` does not guarantee that the response was stored.
 
 ## 11. Limitations
 
 - The cache is in-memory and local to one process; there is no disk persistence or distributed cache.
-- Only `GET` responses are cached.
+- Only `GET` responses are cached (they can also answer `HEAD`).
+- One response is stored per URL: a `Vary` mismatch is a miss, and the new response replaces the stored variant.
 - `CONNECT` tunnels are not cached or inspected.
 - Range/conditional client requests bypass cache lookup.
 - This is a deliberately scoped implementation of shared-cache behavior, not a claim of complete RFC 9111 coverage.

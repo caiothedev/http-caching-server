@@ -127,6 +127,14 @@ namespace proxy::cache {
             req.headers.contains("If-Range") || req.headers.contains("Range");
     }
 
+    bool may_serve_stale_on_error(const CacheEntry& entry, const http::Request& req, Clock::time_point now,
+                                  Seconds max_stale) {
+        if (max_stale.count() <= 0 || entry.must_revalidate || entry.no_cache) return false;
+        if (request_cache_control(req).no_cache) return false;
+        auto staleness = entry.current_age(now) - entry.freshness_lifetime;
+        return staleness <= max_stale;
+    }
+
     // HttpCache
     HttpCache::HttpCache(CacheOptions options) : options_(options), lru_(options.max_bytes) {}
 

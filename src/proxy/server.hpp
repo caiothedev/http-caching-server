@@ -28,6 +28,7 @@ namespace proxy {
         std::atomic<std::uint64_t> tunnels{0};
         std::atomic<std::uint64_t> upstream_errors{0};
         std::atomic<std::uint64_t> client_aborts{0};         // client left while waiting for the origin
+        std::atomic<std::uint64_t> stale_on_error{0};        // stale entries served because the origin failed
         std::atomic<std::uint64_t> blocked_requests{0};      // destination refused by the access policy
         std::atomic<std::uint64_t> rejected_connections{0};  // over --max-connections (503)
         std::atomic<std::int64_t> pending_rejections{0};     // 503 answers still being written

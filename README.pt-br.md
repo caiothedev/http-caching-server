@@ -33,7 +33,9 @@ Um servidor proxy HTTP com sistema de cache desenvolvido em C++ como projeto de 
   - Cálculo de idade (`Age`) e frescor heurístico via `Last-Modified`
   - Revalidação com `If-None-Match` / `If-Modified-Since` e atualização via `304 Not Modified`
   - Suporte a `Vary`; invalidação após POST/PUT/DELETE bem-sucedidos
-  - Header `X-Cache: HIT | MISS | REVALIDATED` nas respostas
+  - Respostas obsoletas são servidas quando a origem está inacessível ou responde 5xx (RFC 9111 §4.2.4/§4.3.3), exceto se `must-revalidate`/`no-cache` proibirem; limitado por `--max-stale-on-error`
+  - Requisições `HEAD` são respondidas a partir de respostas `GET` frescas do cache
+  - Header `X-Cache: HIT | MISS | REVALIDATED | STALE` nas respostas
 - Keep-alive com o cliente, `Expect: 100-continue`, remoção de headers *hop-by-hop*, `Via`, detecção de loop
 - Limites de conexões simultâneas de clientes (incluindo túneis CONNECT) e de tamanho por corpo, com orçamento agregado de 128 MiB para corpos em trânsito; clientes acima do limite recebem `503 Service Unavailable` com `Retry-After`
 - Política de acesso a destinos: lista de hosts permitidos (`--allow-hosts`, com curingas `*.example.com`) e recusa opcional de endereços de loopback/privados/link-local após a resolução DNS (`--block-private`), tanto no encaminhamento quanto no CONNECT

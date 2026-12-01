@@ -33,7 +33,9 @@ An HTTP proxy server with a caching system, developed in C++ as a study project,
   - Age calculation and heuristic freshness from `Last-Modified`
   - Revalidation with `If-None-Match` / `If-Modified-Since` and `304 Not Modified` merging
   - `Vary` support; invalidation after successful POST/PUT/DELETE
-  - `X-Cache: HIT | MISS | REVALIDATED` response header
+  - Stale responses are served when the origin is unreachable or answers 5xx (RFC 9111 §4.2.4/§4.3.3), unless `must-revalidate`/`no-cache` forbid it; bounded by `--max-stale-on-error`
+  - `HEAD` requests are answered from fresh cached `GET` responses
+  - `X-Cache: HIT | MISS | REVALIDATED | STALE` response header
 - Client keep-alive, `Expect: 100-continue`, hop-by-hop header removal, `Via`, loop detection
 - Bounded simultaneous client connections (including CONNECT tunnels) and per-message body size, with a 128 MiB aggregate in-flight body budget; clients over the limit get `503 Service Unavailable` with `Retry-After`
 - Destination access policy: host allowlist (`--allow-hosts`, with `*.example.com` wildcards) and optional refusal of loopback/private/link-local addresses after DNS resolution (`--block-private`), for both forwarding and CONNECT

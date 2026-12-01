@@ -50,6 +50,7 @@ namespace proxy::cache {
         std::size_t max_bytes = 64 * 1024 * 1024;
         std::size_t max_entry_bytes = 8 * 1024 * 1024;
         Seconds max_heuristic_lifetime{24 * 3600};
+        Seconds max_stale_on_error{24 * 3600};
     };
 
     struct CacheStats {
@@ -76,6 +77,13 @@ namespace proxy::cache {
 
     // Request carries its own validators/conditions; the cache then just forwards it.
     bool is_conditional(const http::Request& req);
+
+    // Whether a stale entry may be served because the origin failed (connection
+    // error, timeout, invalid response or 5xx). Never for responses marked
+    // must-revalidate / proxy-revalidate / s-maxage / no-cache, nor when the
+    // client asked for validation with no-cache, nor beyond `max_stale`.
+    bool may_serve_stale_on_error(const CacheEntry& entry, const http::Request& req, Clock::time_point now,
+                                  Seconds max_stale);
 
     // Thread-safe shared HTTP cache keyed by normalized absolute URL.
     class HttpCache {

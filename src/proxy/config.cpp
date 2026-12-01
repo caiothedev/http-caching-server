@@ -100,6 +100,10 @@ namespace proxy {
                 cfg.cache.max_entry_bytes = static_cast<std::size_t>(n) * 1024 * 1024;
             } else if (arg == "--no-cache") {
                 cfg.cache_enabled = false;
+            } else if (arg == "--max-stale-on-error") {
+                if (!next() || !parse_number(value, 0, 365 * 86400, n))
+                    return error("invalid --max-stale-on-error");
+                cfg.cache.max_stale_on_error = std::chrono::seconds(n);
             } else if (arg == "--timeout") {
                 if (!next() || !parse_number(value, 1, 3600, n)) return error("invalid --timeout");
                 cfg.upstream_timeout = std::chrono::seconds(n);

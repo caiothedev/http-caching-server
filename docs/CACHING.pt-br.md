@@ -94,6 +94,8 @@ Se a origem retornar `304 Not Modified`, o proxy combina os cabeçalhos aplicáv
 
 Se a origem retornar uma nova resposta, ela será avaliada para armazenamento e substituirá ou invalidará a entrada obsoleta conforme apropriado.
 
+Se a origem não puder ser alcançada (falha de resolução ou de conexão, timeout, resposta inválida) ou responder com status `5xx`, o proxy entrega a entrada obsoleta no lugar, com `X-Cache: STALE` e o `Age` atual (RFC 9111 §4.2.4 e §4.3.3). Isso nunca acontece quando a resposta armazenada tem `must-revalidate`, `proxy-revalidate`, `s-maxage` ou `no-cache`, quando a requisição tem `no-cache` (ou `Pragma: no-cache`), quando a entrada passou mais de `--max-stale-on-error` segundos do seu tempo de frescor (padrão 86400; `0` desativa o recurso), ou depois que parte de uma nova resposta já foi repassada ao cliente. Cada uso é contado na estatística `stale_on_error`.
+
 ## 8. Invalidação
 
 Após uma requisição insegura bem-sucedida (um método diferente de `GET` ou `HEAD`, com status de resposta menor que `400`), o proxy invalida:
@@ -120,14 +122,16 @@ Respostas que ainda estão chegando quando seus headers são processados são tr
 | `X-Cache` | `HIT` | Uma resposta armazenada e fresca foi entregue sem contato com a origem. |
 | `X-Cache` | `MISS` | A requisição foi buscada na origem; o armazenamento é tentado quando o cache está habilitado. |
 | `X-Cache` | `REVALIDATED` | Uma entrada obsoleta foi validada pela origem com `304 Not Modified`. |
+| `X-Cache` | `STALE` | Uma entrada obsoleta foi entregue porque a origem falhou ou respondeu `5xx`. |
 | `Age` | segundos | Idade atual calculada de uma resposta entregue pelo cache. |
 
-Respostas a métodos diferentes de `GET` não recebem o cabeçalho `X-Cache`. Um `MISS` não garante que a resposta tenha sido armazenada.
+Uma requisição `HEAD` é respondida a partir de uma resposta `GET` armazenada e fresca (`X-Cache: HIT`, com o `Content-Length` do corpo armazenado); caso contrário, é encaminhada e nunca armazenada. As demais respostas a métodos diferentes de `GET` não recebem o cabeçalho `X-Cache`. Um `MISS` não garante que a resposta tenha sido armazenada.
 
 ## 11. Limitações
 
 - O cache é mantido em memória e é local a um processo; não há persistência em disco nem cache distribuído.
-- Somente respostas a requisições `GET` são armazenadas.
+- Somente respostas a requisições `GET` são armazenadas (elas também podem responder a `HEAD`).
+- Uma única resposta é armazenada por URL: divergência de `Vary` é um *miss*, e a nova resposta substitui a variante armazenada.
 - Túneis `CONNECT` não são armazenados nem inspecionados.
 - Requisições condicionais/de intervalo do cliente ignoram a consulta ao cache.
 - Esta é uma implementação deliberadamente limitada do comportamento de cache compartilhado, não uma declaração de cobertura completa da RFC 9111.

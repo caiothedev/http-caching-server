@@ -191,6 +191,7 @@ curl http://127.0.0.1:8080/__proxy/stats
   "tunnels": 2,
   "upstream_errors": 0,
   "client_aborts": 0,
+  "stale_on_error": 0,
   "blocked_requests": 0,
   "rejected_connections": 0,
   "upstream_pool": {

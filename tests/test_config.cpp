@@ -160,3 +160,27 @@ TEST_CASE("upstream pool options are parsed", "[config]") {
     CHECK_FALSE(parse({"http_proxy", "--pool-size", "1025"}).config);
     CHECK_FALSE(parse({"http_proxy", "--pool-idle-timeout", "0"}).config);
 }
+
+TEST_CASE("help lists every option the parser accepts", "[config]") {
+    auto help = parse({"http_proxy", "--help"}).message;
+    for (auto option : {"--listen", "--port", "--threads", "--cache-size", "--max-object",
+                        "--max-connections", "--max-body", "--no-cache", "--max-stale-on-error", "--timeout",
+                        "--idle-timeout", "--tunnel-timeout", "--pool-size", "--pool-idle-timeout",
+                        "--connect-ports", "--allow-hosts", "--block-private", "--log-level", "--help"}) {
+        INFO(option);
+        CHECK(help.find(option) != std::string::npos);
+    }
+}
+
+TEST_CASE("max-stale-on-error is parsed", "[config]") {
+    auto defaults = parse({"http_proxy"});
+    REQUIRE(defaults.config);
+    CHECK(defaults.config->cache.max_stale_on_error == std::chrono::seconds{86400});
+
+    auto disabled = parse({"http_proxy", "--max-stale-on-error", "0"});
+    REQUIRE(disabled.config);
+    CHECK(disabled.config->cache.max_stale_on_error == std::chrono::seconds{0});
+
+    CHECK_FALSE(parse({"http_proxy", "--max-stale-on-error"}).config);
+    CHECK_FALSE(parse({"http_proxy", "--max-stale-on-error", "-1"}).config);
+}

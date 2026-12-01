@@ -235,7 +235,9 @@ namespace proxy {
         cache_key_ = url_->to_string();
         cache::EntryPtr stale;
         const auto request_cc = cache::parse_cache_control(req.headers.get_combined("Cache-Control"));
-        const bool cache_lookup_eligible = req.method == "GET" && !cache::is_conditional(req);
+        // A stored GET response can also answer HEAD (RFC 9110 §9.3.2).
+        const bool cache_lookup_eligible =
+            (req.method == "GET" || req.method == "HEAD") && !cache::is_conditional(req);
 
         // only-if-cached is an origin-access prohibition, not merely a cache
         // lookup hint. Enforce it before any path that can forward upstream.
@@ -254,7 +256,11 @@ namespace proxy {
                 current_ = std::move(req);
                 return send_error(504, "resource not available in cache (only-if-cached)");
             }
-            if (result.status == cache::LookupStatus::NeedsValidation) stale = result.entry;
+            // HEAD is only answered from fresh entries: revalidating with a HEAD
+            // would replace the stored GET response with a bodyless one.
+            if (result.status == cache::LookupStatus::NeedsValidation && req.method == "GET") {
+                stale = result.entry;
+            }
         }
 
         forward(std::move(req), std::move(stale));
@@ -276,6 +282,7 @@ namespace proxy {
              << "  \"tunnels\": " << s.tunnels.load() << ",\n"
              << "  \"upstream_errors\": " << s.upstream_errors.load() << ",\n"
              << "  \"client_aborts\": " << s.client_aborts.load() << ",\n"
+             << "  \"stale_on_error\": " << s.stale_on_error.load() << ",\n"
              << "  \"blocked_requests\": " << s.blocked_requests.load() << ",\n"
              << "  \"rejected_connections\": " << s.rejected_connections.load() << ",\n"
              << "  \"upstream_pool\": {\n"
@@ -363,16 +370,38 @@ namespace proxy {
         if (pending_.size() < kMaxBufferedWhileBusy) do_read();
     }
 
+    // RFC 9111 §4.2.4 / §4.3.3: when the origin cannot be reached or answers
+    // 5xx, a stale stored response may be served instead, if nothing forbids it.
+    bool Session::serve_stale_after_error(std::string_view reason) {
+        const auto& opts = ctx_->cache.options();
+        if (!stale_ || streaming_ ||
+            !cache::may_serve_stale_on_error(*stale_, current_, cache::Clock::now(),
+                                             opts.max_stale_on_error)) {
+            return false;
+        }
+        auto stale = std::move(stale_);
+        if (upstream_) {
+            upstream_->cancel();
+            upstream_.reset();
+        }
+        ctx_->stats.stale_on_error++;
+        LOG_WARN("[" << id_ << "] " << reason << "; serving stale " << cache_key_);
+        serve_entry(stale, "STALE");
+        return true;
+    }
+
     void Session::on_upstream_error(UpstreamError error) {
         upstream_.reset();
         if (closed_) return;
 
         if (error.forbidden) {
+            stale_.reset();
             ctx_->stats.blocked_requests++;
             LOG_WARN("[" << id_ << "] " << error.message);
             return send_error(403, "destination address is not allowed");
         }
         ctx_->stats.upstream_errors++;
+        if (serve_stale_after_error("upstream error: " + error.message)) return;
         if (streaming_) {
             // The status line is already out: all we can do is cut the
             // connection, so the client sees a truncated body (a missing
@@ -382,6 +411,7 @@ namespace proxy {
             if (stale_) ctx_->cache.invalidate(cache_key_);
             return close();
         }
+        stale_.reset();
         LOG_WARN("[" << id_ << "] upstream error: " << error.message);
         send_error(error.timed_out ? 504 : 502, error.message);
     }
@@ -408,6 +438,10 @@ namespace proxy {
             upstream_.reset();
             keep_alive_ = false;
             return send_error(502, "upstream protocol upgrade is not supported");
+        }
+        if (resp.status >= 500 && stale_ &&
+            serve_stale_after_error("origin answered " + std::to_string(resp.status))) {
+            return;
         }
         if (complete) return on_upstream_complete(std::move(resp));
         start_stream(std::move(resp));
@@ -584,6 +618,9 @@ namespace proxy {
         head.reason = entry->response.reason;
         head.headers = entry->response.headers;
         head.headers.set("Age", std::to_string(entry->current_age(cache::Clock::now()).count()));
+        // A HEAD answered from a stored GET advertises the length of the body it omits.
+        if (current_.method == "HEAD")
+            head.headers.set("Content-Length", std::to_string(entry->response.body.size()));
         serving_ = entry;
         write_response(std::move(head), entry->response.body, cache_status);
     }

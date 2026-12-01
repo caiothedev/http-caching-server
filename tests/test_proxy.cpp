@@ -843,3 +843,109 @@ TEST_CASE("a disabled pool sends Connection: close and opens a connection per re
     CHECK(connections == 2);
     CHECK(close_headers == 2);
 }
+
+TEST_CASE("HEAD is answered from a fresh cached GET response", "[proxy]") {
+    std::atomic<int> hits{0};
+    FakeOrigin origin(FakeOrigin::http(
+        [](const proxy::http::Request&, tcp::socket& s) {
+            send(s, http_response(200, "hello world", "Cache-Control: max-age=60\r\n"));
+        },
+        &hits));
+    ProxyHarness proxy;
+
+    auto first = proxy.connect();
+    send(first, get(origin.url("/head")));
+    REQUIRE(read_response(first));
+
+    auto client = proxy.connect();
+    auto request = get(origin.url("/head"));
+    request.replace(0, 3, "HEAD");
+    send(client, request);
+    std::string leftover;
+    auto resp = read_response(client, leftover, "HEAD");
+    REQUIRE(resp);
+    CHECK(resp->status == 200);
+    CHECK(resp->body.empty());
+    CHECK(header(*resp, "Content-Length") == "11");
+    CHECK(header(*resp, "X-Cache") == "HIT");
+    CHECK(hits == 1);
+}
+
+namespace {
+
+    // Stores a response that is stale at once (max-age=0) but has a validator,
+    // so the next request goes to the origin.
+    const std::string kStaleHeaders = "Cache-Control: max-age=0\r\nETag: \"v1\"\r\n";
+
+    std::optional<proxy::http::Response> fetch(ProxyHarness& proxy, const std::string& url) {
+        auto client = proxy.connect();
+        send(client, get(url));
+        return read_response(client);
+    }
+
+}  // namespace
+
+TEST_CASE("a stale entry is served when the origin answers 5xx", "[proxy][stale]") {
+    std::atomic<int> calls{0};
+    FakeOrigin origin(FakeOrigin::http([&calls](const proxy::http::Request&, tcp::socket& s) {
+        if (calls++ == 0) return send(s, http_response(200, "original", kStaleHeaders));
+        send(s, http_response(503, "down"));
+    }));
+    ProxyHarness proxy;
+
+    REQUIRE(fetch(proxy, origin.url("/stale")));
+    auto resp = fetch(proxy, origin.url("/stale"));
+    REQUIRE(resp);
+    CHECK(resp->status == 200);
+    CHECK(resp->body == "original");
+    CHECK(header(*resp, "X-Cache") == "STALE");
+    CHECK(proxy.ctx->stats.stale_on_error == 1);
+}
+
+TEST_CASE("a stale entry is served when the origin is unreachable", "[proxy][stale]") {
+    ProxyHarness proxy;
+    std::string url;
+    {
+        FakeOrigin origin(FakeOrigin::http([](const proxy::http::Request&, tcp::socket& s) {
+            send(s, http_response(200, "original", kStaleHeaders));
+        }));
+        url = origin.url("/gone");
+        REQUIRE(fetch(proxy, url));
+    }  // the origin is gone: connections are refused
+
+    auto resp = fetch(proxy, url);
+    REQUIRE(resp);
+    CHECK(resp->status == 200);
+    CHECK(resp->body == "original");
+    CHECK(header(*resp, "X-Cache") == "STALE");
+}
+
+TEST_CASE("must-revalidate and --max-stale-on-error 0 forbid serving stale on errors", "[proxy][stale]") {
+    std::atomic<int> calls{0};
+    FakeOrigin origin(FakeOrigin::http([&calls](const proxy::http::Request& req, tcp::socket& s) {
+        if (calls++ % 2 == 0) {
+            auto extra = req.target == "/strict"
+                             ? "Cache-Control: max-age=0, must-revalidate\r\nETag: \"v1\"\r\n"
+                             : kStaleHeaders;
+            return send(s, http_response(200, "original", extra));
+        }
+        send(s, http_response(503, "down"));
+    }));
+
+    SECTION("must-revalidate") {
+        ProxyHarness proxy;
+        REQUIRE(fetch(proxy, origin.url("/strict")));
+        auto resp = fetch(proxy, origin.url("/strict"));
+        REQUIRE(resp);
+        CHECK(resp->status == 503);
+    }
+    SECTION("disabled") {
+        proxy::Config config;
+        config.cache.max_stale_on_error = std::chrono::seconds{0};
+        ProxyHarness proxy(config);
+        REQUIRE(fetch(proxy, origin.url("/lenient")));
+        auto resp = fetch(proxy, origin.url("/lenient"));
+        REQUIRE(resp);
+        CHECK(resp->status == 503);
+    }
+}

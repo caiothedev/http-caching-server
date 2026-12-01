@@ -42,6 +42,7 @@ Options that take a value accept both forms:
 | `--max-connections N` | `16` | 1–1024 | Maximum simultaneous client connections, including CONNECT tunnels. |
 | `--max-body MB` | `8` | 1–128 MiB | Maximum individual request/response body size. The product of this value and `--max-connections` cannot exceed 128 MiB. |
 | `--no-cache` | disabled | flag | Disables cache lookup and storage; requests are forwarded. |
+| `--max-stale-on-error SEC` | `86400` | 0–31,536,000 seconds | How far past its freshness lifetime a cached response may still be served when the origin fails or answers `5xx`. `0` disables serving stale responses on errors. |
 | `--timeout SEC` | `30` | 1–3600 seconds | Maximum upstream total duration and inactivity period; both use this timeout. |
 | `--idle-timeout SEC` | `60` | 1–3600 seconds | Idle client keep-alive timeout. |
 | `--tunnel-timeout SEC` | `300` | 1–86400 seconds | Idle CONNECT tunnel timeout. |
