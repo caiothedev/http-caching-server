@@ -13,11 +13,11 @@ namespace proxy {
     Tunnel::Tunnel(tcp::socket client, tcp::socket server, std::chrono::seconds idle_timeout, std::uint64_t id,
                    std::function<void()> on_close)
         : client_(std::move(client)),
-        server_(std::move(server)),
-        deadline_(client_.get_executor()),
-        idle_timeout_(idle_timeout),
-        id_(id),
-        on_close_(std::move(on_close)) {
+            server_(std::move(server)),
+            deadline_(client_.get_executor()),
+            idle_timeout_(idle_timeout),
+            id_(id),
+            on_close_(std::move(on_close)) {
         upstream_.from = &client_;
         upstream_.to = &server_;
         downstream_.from = &server_;

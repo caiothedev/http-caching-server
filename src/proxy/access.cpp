@@ -93,6 +93,12 @@ namespace proxy {
             return s.front() != '.' && s.back() != '.' && s.find("..") == std::string_view::npos;
         }
 
+        unsigned char byte_mask(unsigned prefix, unsigned bit) {
+            if (bit >= prefix) return 0;
+            if (prefix - bit >= 8) return 0xff;
+            return static_cast<unsigned char>(0xffu << (8 - (prefix - bit)));
+        }
+
         std::string_view without_trailing_dot(std::string_view host) {
             if (!host.empty() && host.back() == '.') host.remove_suffix(1);
             return host;
@@ -131,6 +137,77 @@ namespace proxy {
             } else if (h == pattern) {
                 return true;
             }
+        }
+        return false;
+    }
+
+    ip::address normalize_address(const ip::address& address) {
+        if (address.is_v6() && address.to_v6().is_v4_mapped()) {
+            return ip::make_address_v4(ip::v4_mapped, address.to_v6());
+        }
+        return address;
+    }
+
+    bool parse_network(std::string_view text, IpNetwork& out) {
+        text = util::trim(text);
+        auto slash = text.find('/');
+        auto addr_text = std::string(text.substr(0, slash));
+        if (addr_text.size() >= 2 && addr_text.front() == '[' && addr_text.back() == ']') {
+            addr_text = addr_text.substr(1, addr_text.size() - 2);
+        }
+        boost::system::error_code ec;
+        auto address = ip::make_address(addr_text, ec);
+        if (ec) return false;
+
+        const unsigned max_prefix = address.is_v4() ? 32 : 128;
+        unsigned prefix = max_prefix;
+        if (slash != std::string_view::npos) {
+            std::uint64_t n = 0;
+            if (!util::parse_uint(text.substr(slash + 1), n) || n > max_prefix) return false;
+            prefix = static_cast<unsigned>(n);
+        }
+        // ::ffff:a.b.c.d/n (n >= 96) is the IPv4 network a.b.c.d/(n - 96).
+        if (address.is_v6() && address.to_v6().is_v4_mapped()) {
+            if (prefix < 96) return false;
+            address = normalize_address(address);
+            prefix -= 96;
+        }
+
+        // Clear the host bits so that contains() can compare whole bytes.
+        if (address.is_v4()) {
+            auto bits = address.to_v4().to_uint();
+            std::uint32_t mask = prefix == 0 ? 0 : ~std::uint32_t{0} << (32 - prefix);
+            out.address = ip::address_v4(bits & mask);
+        } else {
+            auto bytes = address.to_v6().to_bytes();
+            for (std::size_t i = 0; i < bytes.size(); ++i) {
+                bytes[i] &= byte_mask(prefix, static_cast<unsigned>(i * 8));
+            }
+            out.address = ip::address_v6(bytes);
+        }
+        out.prefix = prefix;
+        return true;
+    }
+
+    bool IpNetwork::contains(const ip::address& candidate) const {
+        auto addr = normalize_address(candidate);
+        if (addr.is_v4() != address.is_v4()) return false;
+        if (addr.is_v4()) {
+            std::uint32_t mask = prefix == 0 ? 0 : ~std::uint32_t{0} << (32 - prefix);
+            return (addr.to_v4().to_uint() & mask) == address.to_v4().to_uint();
+        }
+        auto a = addr.to_v6().to_bytes();
+        auto n = address.to_v6().to_bytes();
+        for (std::size_t i = 0; i < a.size(); ++i) {
+            if ((a[i] & byte_mask(prefix, static_cast<unsigned>(i * 8))) != n[i]) return false;
+        }
+        return true;
+    }
+
+    bool ClientPolicy::client_allowed(const ip::address& address) const {
+        if (allowed_clients.empty()) return true;
+        for (const auto& network : allowed_clients) {
+            if (network.contains(address)) return true;
         }
         return false;
     }

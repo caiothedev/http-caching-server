@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -37,6 +38,29 @@ namespace proxy {
         // resolve to internal addresses.
         std::vector<boost::asio::ip::tcp::endpoint> filter(
             const boost::asio::ip::tcp::resolver::results_type& results) const;
+    };
+
+    struct IpNetwork {
+        boost::asio::ip::address address;  // host bits cleared
+        unsigned prefix = 0;
+
+        bool contains(const boost::asio::ip::address& candidate) const;
+    };
+
+    // Parses "a.b.c.d/n", "x::y/n" or a single address (a /32 or /128 network).
+    // IPv4-mapped IPv6 networks are stored as IPv4. Returns false when malformed.
+    bool parse_network(std::string_view text, IpNetwork& out);
+
+    // ::ffff:a.b.c.d becomes a.b.c.d, so a dual-stack listener applies IPv4 rules
+    // to IPv4 clients. Other addresses are returned unchanged.
+    boost::asio::ip::address normalize_address(const boost::asio::ip::address& address);
+
+    // Which clients may use the proxy, and how many connections each may hold.
+    struct ClientPolicy {
+        std::vector<IpNetwork> allowed_clients;  // empty = any client
+        std::size_t max_per_client = 0;          // simultaneous connections per IP; 0 = no limit
+
+        bool client_allowed(const boost::asio::ip::address& address) const;
     };
 
 }  // namespace proxyF

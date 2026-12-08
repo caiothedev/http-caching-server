@@ -88,3 +88,64 @@ TEST_CASE("address filtering only applies when private destinations are blocked"
     CHECK_FALSE(policy.address_allowed(loopback));
     CHECK(policy.address_allowed(boost::asio::ip::make_address("8.8.8.8")));
 }
+
+namespace {
+    proxy::IpNetwork network(const char* text) {
+        proxy::IpNetwork out;
+        REQUIRE(proxy::parse_network(text, out));
+        return out;
+    }
+    bool in(const char* net, const char* addr) {
+        return network(net).contains(boost::asio::ip::make_address(addr));
+    }
+}  // namespace
+
+TEST_CASE("client networks are parsed in CIDR notation", "[access][clients]") {
+    auto n = network("10.1.2.3/8");
+    CHECK(n.address.to_string() == "10.0.0.0");  // host bits cleared
+    CHECK(n.prefix == 8);
+    CHECK(network("192.168.0.7").prefix == 32);
+    CHECK(network("::1").prefix == 128);
+    CHECK(network("[2001:db8::]/32").address.to_string() == "2001:db8::");
+    CHECK(network("2001:db8:abcd::1/36").address.to_string() == "2001:db8:a000::");
+    CHECK(network("0.0.0.0/0").prefix == 0);
+    // IPv4-mapped networks become IPv4 networks.
+    auto mapped = network("::ffff:10.0.0.0/104");
+    CHECK(mapped.address.is_v4());
+    CHECK(mapped.prefix == 8);
+
+    proxy::IpNetwork out;
+    for (auto bad : {"", "10.0.0.0/33", "::/129", "10.0.0.0/", "10.0.0.0/x", "example.com", "10.0.0.0/-1",
+                     "::ffff:10.0.0.0/64", "300.1.1.1"}) {
+        INFO(bad);
+        CHECK_FALSE(proxy::parse_network(bad, out));
+    }
+}
+
+TEST_CASE("client networks match addresses by prefix", "[access][clients]") {
+    CHECK(in("10.0.0.0/8", "10.255.1.2"));
+    CHECK_FALSE(in("10.0.0.0/8", "11.0.0.1"));
+    CHECK(in("172.16.0.0/12", "172.31.255.255"));
+    CHECK_FALSE(in("172.16.0.0/12", "172.32.0.0"));
+    CHECK(in("0.0.0.0/0", "8.8.8.8"));
+    CHECK(in("127.0.0.1", "127.0.0.1"));
+    CHECK_FALSE(in("127.0.0.1", "127.0.0.2"));
+    CHECK(in("2001:db8::/32", "2001:db8:ffff::1"));
+    CHECK_FALSE(in("2001:db8::/32", "2001:db9::1"));
+    CHECK(in("2001:db8:a000::/36", "2001:db8:afff::1"));
+    CHECK_FALSE(in("2001:db8:a000::/36", "2001:db8:b000::1"));
+    // A v4-mapped client (dual-stack listener) is matched by IPv4 rules, never by IPv6 ones.
+    CHECK(in("10.0.0.0/8", "::ffff:10.1.2.3"));
+    CHECK_FALSE(in("::/0", "10.1.2.3"));
+}
+
+TEST_CASE("the client policy allows any client unless networks are listed", "[access][clients]") {
+    proxy::ClientPolicy policy;
+    CHECK(policy.client_allowed(boost::asio::ip::make_address("203.0.113.9")));
+    policy.allowed_clients = {network("10.0.0.0/8"), network("::1")};
+    CHECK(policy.client_allowed(boost::asio::ip::make_address("10.9.9.9")));
+    CHECK(policy.client_allowed(boost::asio::ip::make_address("::1")));
+    CHECK(policy.client_allowed(boost::asio::ip::make_address("::ffff:10.0.0.1")));
+    CHECK_FALSE(policy.client_allowed(boost::asio::ip::make_address("127.0.0.1")));
+    CHECK(proxy::normalize_address(boost::asio::ip::make_address("::ffff:1.2.3.4")).to_string() == "1.2.3.4");
+}

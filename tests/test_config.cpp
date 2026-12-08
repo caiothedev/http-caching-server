@@ -1,3 +1,5 @@
+#include <cstdio>
+#include <fstream>
 #include <string>
 #include <vector>
 
@@ -54,7 +56,7 @@ TEST_CASE("numeric options enforce their documented ranges", "[config]") {
     const std::vector<std::vector<std::string>> invalid = {
         {"http_proxy", "--port", "0"}, {"http_proxy", "--port", "65536"},
         {"http_proxy", "--port", "abc"}, {"http_proxy", "--threads", "0"},
-        {"http_proxy", "--threads", "1025"}, {"http_proxy", "--max-connections", "0"},
+        {"http_proxy", "--threads", "1025"}, {"http_proxy", "--max-connections", "--max-connections-per-client", "--allow-clients", "0"},
         {"http_proxy", "--max-connections", "1025"}, {"http_proxy", "--max-body", "0"},
         {"http_proxy", "--max-body", "129"}, {"http_proxy", "--cache-size", "0"},
         {"http_proxy", "--cache-size", "1048577"}, {"http_proxy", "--max-object", "0"},
@@ -163,10 +165,13 @@ TEST_CASE("upstream pool options are parsed", "[config]") {
 
 TEST_CASE("help lists every option the parser accepts", "[config]") {
     auto help = parse({"http_proxy", "--help"}).message;
-    for (auto option : {"--listen", "--port", "--threads", "--cache-size", "--max-object",
-                        "--max-connections", "--max-body", "--no-cache", "--max-stale-on-error", "--timeout",
-                        "--idle-timeout", "--tunnel-timeout", "--pool-size", "--pool-idle-timeout",
-                        "--connect-ports", "--allow-hosts", "--block-private", "--log-level", "--help"}) {
+    for (auto option : {"--listen",         "--port",         "--threads",
+                        "--cache-size",     "--max-object",   "--max-connections",
+                        "--max-body",       "--no-cache",     "--max-stale-on-error",
+                        "--timeout",        "--idle-timeout", "--header-timeout",
+                        "--tunnel-timeout", "--pool-size",    "--pool-idle-timeout",
+                        "--connect-ports",  "--allow-hosts",  "--block-private",
+                        "--log-level",      "--help"}) {
         INFO(option);
         CHECK(help.find(option) != std::string::npos);
     }
@@ -183,4 +188,67 @@ TEST_CASE("max-stale-on-error is parsed", "[config]") {
 
     CHECK_FALSE(parse({"http_proxy", "--max-stale-on-error"}).config);
     CHECK_FALSE(parse({"http_proxy", "--max-stale-on-error", "-1"}).config);
+}
+
+TEST_CASE("header-timeout is parsed", "[config]") {
+    auto defaults = parse({"http_proxy"});
+    REQUIRE(defaults.config);
+    CHECK(defaults.config->header_timeout == std::chrono::seconds{15});
+
+    auto custom = parse({"http_proxy", "--header-timeout", "5"});
+    REQUIRE(custom.config);
+    CHECK(custom.config->header_timeout == std::chrono::seconds{5});
+
+    CHECK_FALSE(parse({"http_proxy", "--header-timeout", "0"}).config);
+    CHECK_FALSE(parse({"http_proxy", "--header-timeout"}).config);
+}
+
+TEST_CASE("client admission options are parsed", "[config]") {
+    auto defaults = parse({"http_proxy"});
+    REQUIRE(defaults.config);
+    CHECK(defaults.config->clients.allowed_clients.empty());
+    CHECK(defaults.config->clients.max_per_client == 0);
+
+    auto custom =
+        parse({"http_proxy", "--allow-clients", "10.0.0.0/8, ::1", "--max-connections-per-client", "4"});
+    REQUIRE(custom.config);
+    REQUIRE(custom.config->clients.allowed_clients.size() == 2);
+    CHECK(custom.config->clients.allowed_clients[0].prefix == 8);
+    CHECK(custom.config->clients.allowed_clients[1].address.to_string() == "::1");
+    CHECK(custom.config->clients.max_per_client == 4);
+
+    CHECK_FALSE(parse({"http_proxy", "--allow-clients", "10.0.0.0/40"}).config);
+    CHECK_FALSE(parse({"http_proxy", "--allow-clients", "localhost"}).config);
+    CHECK_FALSE(parse({"http_proxy", "--allow-clients", ","}).config);
+    CHECK_FALSE(parse({"http_proxy", "--max-connections-per-client", "-1"}).config);
+    CHECK_FALSE(parse({"http_proxy", "--max-connections-per-client", "2000"}).config);
+}
+
+TEST_CASE("auth-file and stats access are parsed", "[config]") {
+    const std::string path = "config-test-credentials.txt";
+    std::ofstream(path) << "alice:secret\n";
+
+    auto defaults = parse({"http_proxy"});
+    REQUIRE(defaults.config);
+    CHECK_FALSE(defaults.config->credentials.enabled());
+    CHECK(defaults.config->stats_access == proxy::StatsAccess::Public);
+
+    // With credentials the statistics require them, unless --stats says otherwise.
+    auto with_auth = parse({"http_proxy", "--auth-file", path});
+    REQUIRE(with_auth.config);
+    CHECK(with_auth.config->credentials.entries == std::vector<std::string>{"alice:secret"});
+    CHECK(with_auth.config->stats_access == proxy::StatsAccess::Authenticated);
+    auto public_stats = parse({"http_proxy", "--stats", "on", "--auth-file", path});
+    REQUIRE(public_stats.config);
+    CHECK(public_stats.config->stats_access == proxy::StatsAccess::Public);
+
+    auto off = parse({"http_proxy", "--stats=off"});
+    REQUIRE(off.config);
+    CHECK(off.config->stats_access == proxy::StatsAccess::Off);
+
+    CHECK_FALSE(parse({"http_proxy", "--stats", "auth"}).config);  // needs --auth-file
+    CHECK_FALSE(parse({"http_proxy", "--stats", "maybe"}).config);
+    CHECK_FALSE(parse({"http_proxy", "--auth-file", "/nonexistent/credentials"}).config);
+    CHECK_FALSE(parse({"http_proxy", "--auth-file"}).config);
+    std::remove(path.c_str());
 }

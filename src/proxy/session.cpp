@@ -21,6 +21,7 @@ namespace proxy {
     namespace {
 
         constexpr std::string_view kViaToken = "http-caching-proxy";
+        const std::string kAuthChallenge = "Basic realm=\"http-caching-proxy\", charset=\"UTF-8\"";
         const std::string kVia = "1.1 " + std::string(kViaToken);
         const std::string kContinue = "HTTP/1.1 100 Continue\r\n\r\n";
         const std::string kConnectEstablished = "HTTP/1.1 200 Connection Established\r\n\r\n";
@@ -28,6 +29,8 @@ namespace proxy {
         // While a request is in progress the client socket is still read, to
         // notice disconnects; pipelined bytes are kept, up to this many.
         constexpr std::size_t kMaxBufferedWhileBusy = 64 * 1024;
+
+        constexpr std::size_t kWriteBlock = 64 * 1024;
 
         bool is_unsafe_method(std::string_view m) {
             return m != "GET" && m != "HEAD" && m != "OPTIONS" && m != "TRACE";
@@ -43,21 +46,20 @@ namespace proxy {
 
     }  // namespace
 
-    Session::Session(tcp::socket socket, std::shared_ptr<ProxyContext> ctx)
+    Session::Session(tcp::socket socket, std::shared_ptr<ProxyContext> ctx,
+                    std::shared_ptr<ConnectionSlot> slot)
         : client_(std::move(socket)),
-          ctx_(std::move(ctx)),
-          deadline_(client_.get_executor()),
-          shutdown_grace_(client_.get_executor()),
-          id_(ctx_->next_session_id.fetch_add(1)),
-          parser_(ctx_->config.limits) {
+            ctx_(std::move(ctx)),
+            deadline_(client_.get_executor()),
+            shutdown_grace_(client_.get_executor()),
+            header_deadline_(client_.get_executor()),
+            id_(ctx_->next_session_id.fetch_add(1)),
+            parser_(ctx_->config.limits),
+            slot_(std::move(slot)) {
         boost::system::error_code ec;
         auto ep = client_.remote_endpoint(ec);
         peer_ = ec ? "?" : ep.address().to_string() + ":" + std::to_string(ep.port());
         ctx_->stats.connections++;
-    }
-
-    Session::~Session() {
-        if (!connection_slot_transferred_) ctx_->stats.active_connections--;
     }
 
     void Session::start() {
@@ -67,6 +69,8 @@ namespace proxy {
             LOG_DEBUG("[" << self->id_ << "] timeout, closing");
             self->close();
         });
+        header_deadline_.start(ctx_->config.header_timeout, [self] { self->on_header_timeout(); });
+        header_timer_armed_ = true;
         do_read();
     }
 
@@ -79,14 +83,15 @@ namespace proxy {
             // Let an upstream exchange or response write finish; otherwise this
             // connection is idle/partial and can be closed immediately.
             if (self->upstream_ || self->writing_) {
-                if (self->streaming_) self->arm_shutdown_grace();
+                if (self->streaming_ || self->writing_) self->arm_shutdown_grace();
                 return;
             }
             self->close();
         });
     }
 
-    // A streamed body can go on for a long time: once shutdown was requested it
+    // A streamed body, or a large body written to a slow client, can go on for a
+    // long time: once shutdown was requested it
     // gets --timeout to finish, then it is cut so shutdown stays bounded.
     // (Waiting for response headers is already bounded by the exchange.)
     void Session::arm_shutdown_grace() {
@@ -97,6 +102,25 @@ namespace proxy {
             LOG_INFO("[" << self->id_ << "] shutdown grace period over, closing streamed response");
             self->close();
         });
+    }
+
+    // Fires when a request's header section did not arrive within --header-timeout.
+    // The idle timeout cannot catch this: it is extended by every byte received.
+    void Session::on_header_timeout() {
+        header_timer_armed_ = false;
+        if (closed_) return;
+        ctx_->stats.header_timeouts++;
+        if (!header_bytes_pending_ || busy()) {
+            LOG_DEBUG("[" << id_ << "] no request within the header timeout, closing");
+            return close();
+        }
+        LOG_WARN("[" << id_ << "] request headers from " << peer_ << " not received within "
+                     << ctx_->config.header_timeout.count() << "s");
+        keep_alive_ = false;
+        current_ = {};
+        url_.reset();
+        started_ = std::chrono::steady_clock::now();
+        send_error(408, "request header section not received in time");
     }
 
     // Reading and parsing
@@ -144,6 +168,20 @@ namespace proxy {
     void Session::process() {
         auto used = parser_.feed(pending_);
         pending_.erase(0, used);
+
+        if (parser_.headers_complete() || parser_.status() != http::ParseStatus::NeedMore) {
+            header_bytes_pending_ = false;
+            if (header_timer_armed_) {
+                header_deadline_.suspend();
+                header_timer_armed_ = false;
+            }
+        } else if (used > 0) {
+            header_bytes_pending_ = true;
+            if (!header_timer_armed_) {
+                header_deadline_.extend(ctx_->config.header_timeout);
+                header_timer_armed_ = true;
+            }
+        }
 
         switch (parser_.status()) {
             case http::ParseStatus::Error: {
@@ -198,6 +236,15 @@ namespace proxy {
         keep_alive_ = http::wants_keep_alive(req);
         url_.reset();
         deadline_.suspend();  // the upstream exchange has its own timeout
+
+        const bool local = req.method != "CONNECT" && !req.target.empty() && req.target.front() == '/';
+        if (!local && ctx_->config.credentials.enabled() &&
+            !ctx_->config.credentials.check(req.headers.get_combined("Proxy-Authorization"))) {
+            ctx_->stats.auth_failures++;
+            LOG_WARN("[" << id_ << "] proxy authentication failed for " << peer_);
+            current_ = std::move(req);
+            return send_auth_challenge(407);
+        }
 
         if (req.method == "CONNECT") {
             current_ = std::move(req);
@@ -266,49 +313,74 @@ namespace proxy {
         forward(std::move(req), std::move(stale));
     }
 
+    void Session::send_auth_challenge(int status) {
+        http::Response resp;
+        resp.status = status;
+        resp.headers.add(status == 407 ? "Proxy-Authenticate" : "WWW-Authenticate", kAuthChallenge);
+        resp.headers.add("Content-Type", "text/plain; charset=utf-8");
+        resp.headers.add("Cache-Control", "no-store");
+        resp.body = std::to_string(status) + " " + std::string(http::reason_phrase(status)) + "\n";
+        send_response(std::move(resp), {}, true);
+    }
+
     void Session::handle_local(const http::Request& req) {
-        if (req.method != "GET" || req.target != "/__proxy/stats") {
-            return send_error(400, "this is a proxy server: send absolute-form requests (http://host/path) "
-                                "or GET /__proxy/stats");
+        const bool stats = req.method == "GET" && req.target == "/__proxy/stats";
+        const auto access = ctx_->config.stats_access;
+        if (!stats || access == StatsAccess::Off) {
+            return send_error(stats ? 404 : 400,
+                              "this is a proxy server: send absolute-form requests (http://host/path)");
+        }
+        if (access == StatsAccess::Authenticated) {
+            // Browsers and curl -u send Authorization; curl -U sends Proxy-Authorization.
+            const auto& creds = ctx_->config.credentials;
+            if (!creds.check(req.headers.get_combined("Authorization")) &&
+                !creds.check(req.headers.get_combined("Proxy-Authorization"))) {
+                ctx_->stats.auth_failures++;
+                return send_auth_challenge(401);
+            }
         }
         auto c = ctx_->cache.stats();
         auto& s = ctx_->stats;
         std::ostringstream json;
         json << "{\n"
-             << "  \"connections\": " << s.connections.load() << ",\n"
-             << "  \"active_connections\": " << s.active_connections.load() << ",\n"
-             << "  \"active_tunnels\": " << s.active_tunnels.load() << ",\n"
-             << "  \"requests\": " << s.requests.load() << ",\n"
-             << "  \"tunnels\": " << s.tunnels.load() << ",\n"
-             << "  \"upstream_errors\": " << s.upstream_errors.load() << ",\n"
-             << "  \"client_aborts\": " << s.client_aborts.load() << ",\n"
-             << "  \"stale_on_error\": " << s.stale_on_error.load() << ",\n"
-             << "  \"blocked_requests\": " << s.blocked_requests.load() << ",\n"
-             << "  \"rejected_connections\": " << s.rejected_connections.load() << ",\n"
-             << "  \"upstream_pool\": {\n"
-             << "    \"idle\": " << ctx_->pool.idle() << ",\n"
-             << "    \"reused\": " << ctx_->pool.reused() << "\n"
-             << "  },\n"
-             << "  \"cache\": {\n"
-             << "    \"enabled\": " << (ctx_->config.cache_enabled ? "true" : "false") << ",\n"
-             << "    \"entries\": " << c.entries << ",\n"
-             << "    \"bytes\": " << c.bytes << ",\n"
-             << "    \"capacity\": " << c.capacity << ",\n"
-             << "    \"hits\": " << c.hits << ",\n"
-             << "    \"misses\": " << c.misses << ",\n"
-             << "    \"revalidations\": " << c.revalidations << ",\n"
-             << "    \"stores\": " << c.stores << ",\n"
-             << "    \"evictions\": " << c.evictions << ",\n"
-             << "    \"invalidations\": " << c.invalidations << "\n"
-             << "  }\n"
-             << "}\n";
+            << "  \"connections\": " << s.connections.load() << ",\n"
+            << "  \"active_connections\": " << s.active_connections.load() << ",\n"
+            << "  \"active_tunnels\": " << s.active_tunnels.load() << ",\n"
+            << "  \"requests\": " << s.requests.load() << ",\n"
+            << "  \"tunnels\": " << s.tunnels.load() << ",\n"
+            << "  \"upstream_errors\": " << s.upstream_errors.load() << ",\n"
+            << "  \"client_aborts\": " << s.client_aborts.load() << ",\n"
+            << "  \"stale_on_error\": " << s.stale_on_error.load() << ",\n"
+            << "  \"blocked_requests\": " << s.blocked_requests.load() << ",\n"
+            << "  \"rejected_connections\": " << s.rejected_connections.load() << ",\n"
+            << "  \"rejected_per_client\": " << s.rejected_per_client.load() << ",\n"
+            << "  \"denied_clients\": " << s.denied_clients.load() << ",\n"
+            << "  \"header_timeouts\": " << s.header_timeouts.load() << ",\n"
+            << "  \"auth_failures\": " << s.auth_failures.load() << ",\n"
+            << "  \"upstream_pool\": {\n"
+            << "    \"idle\": " << ctx_->pool.idle() << ",\n"
+            << "    \"reused\": " << ctx_->pool.reused() << "\n"
+            << "  },\n"
+            << "  \"cache\": {\n"
+            << "    \"enabled\": " << (ctx_->config.cache_enabled ? "true" : "false") << ",\n"
+            << "    \"entries\": " << c.entries << ",\n"
+            << "    \"bytes\": " << c.bytes << ",\n"
+            << "    \"capacity\": " << c.capacity << ",\n"
+            << "    \"hits\": " << c.hits << ",\n"
+            << "    \"misses\": " << c.misses << ",\n"
+            << "    \"revalidations\": " << c.revalidations << ",\n"
+            << "    \"stores\": " << c.stores << ",\n"
+            << "    \"evictions\": " << c.evictions << ",\n"
+            << "    \"invalidations\": " << c.invalidations << "\n"
+            << "  }\n"
+            << "}\n";
 
         http::Response resp;
         resp.status = 200;
         resp.headers.add("Content-Type", "application/json");
         resp.headers.add("Cache-Control", "no-store");
         resp.body = json.str();
-        send_response(std::move(resp));
+        send_response(std::move(resp), {}, true);
     }
 
     // Forwarding and caching
@@ -627,8 +699,8 @@ namespace proxy {
 
     // Writing responses
 
-    void Session::prepare_head(http::Response& resp, std::string_view cache_status) {
-        http::remove_hop_by_hop(resp.headers);
+    void Session::prepare_head(http::Response& resp, std::string_view cache_status, bool generated) {
+        if (!generated) http::remove_hop_by_hop(resp.headers);
         resp.version = {1, 1};
         append_via(resp.headers);
         if (!cache_status.empty()) resp.headers.set("X-Cache", std::string(cache_status));
@@ -644,7 +716,7 @@ namespace proxy {
                      << "ms");
     }
 
-    void Session::send_response(http::Response resp, std::string_view cache_status) {
+    void Session::send_response(http::Response resp, std::string_view cache_status, bool generated) {
         if (closed_) return;
         write_resp_ = std::move(resp);
         std::string_view body = write_resp_.body;
@@ -652,14 +724,15 @@ namespace proxy {
         head.status = write_resp_.status;
         head.reason = std::move(write_resp_.reason);
         head.headers = std::move(write_resp_.headers);
-        write_response(std::move(head), body, cache_status);
+        write_response(std::move(head), body, cache_status, generated);
     }
 
     // Writes `head` + `body` without copying the body. `body` must stay valid
     // until the write completes (it lives in write_resp_ or serving_).
-    void Session::write_response(http::Response head, std::string_view body, std::string_view cache_status) {
+    void Session::write_response(http::Response head, std::string_view body, std::string_view cache_status,
+                                 bool generated) {
         if (closed_) return;
-        prepare_head(head, cache_status);
+        prepare_head(head, cache_status, generated);
 
         // The body is complete in memory, so frame it with Content-Length.
         if (!http::response_has_no_body(current_.method, head.status)) {
@@ -675,14 +748,35 @@ namespace proxy {
         log_access(head.status, body.size(), cache_status);
 
         write_head_ = http::serialize_head(head);
+        write_body_ = body;
+        auto first = body.substr(0, kWriteBlock);
+        write_offset_ = first.size();
         std::array<asio::const_buffer, 2> buffers{asio::buffer(write_head_),
-                                                  asio::buffer(body.data(), body.size())};
+                                                asio::buffer(first.data(), first.size())};
         deadline_.extend(ctx_->config.client_idle_timeout);
         writing_ = true;
         asio::async_write(client_, buffers,
-                          [self = shared_from_this()](const boost::system::error_code& ec, std::size_t) {
-                              self->on_write(ec);
-                          });
+                        [self = shared_from_this()](const boost::system::error_code& ec, std::size_t) {
+                            self->on_write_block(ec);
+                        });
+    }
+
+    // Writes the next block of write_body_, or finishes the response. Each block
+    // that reaches the client extends the idle timeout: a slow client that keeps
+    // reading is not cut off, a client that stops reading is.
+    void Session::on_write_block(const boost::system::error_code& ec) {
+        if (closed_) {
+            writing_ = false;
+            return;
+        }
+        if (ec || write_offset_ >= write_body_.size()) return on_write(ec);
+        auto block = write_body_.substr(write_offset_, kWriteBlock);
+        write_offset_ += block.size();
+        deadline_.extend(ctx_->config.client_idle_timeout);
+        asio::async_write(client_, asio::buffer(block.data(), block.size()),
+                        [self = shared_from_this()](const boost::system::error_code& e, std::size_t) {
+                            self->on_write_block(e);
+                        });
     }
 
     void Session::send_error(int status, const std::string& message) {
@@ -691,13 +785,15 @@ namespace proxy {
         resp.headers.add("Content-Type", "text/plain; charset=utf-8");
         resp.headers.add("Cache-Control", "no-store");
         resp.body = std::to_string(status) + " " + std::string(http::reason_phrase(status)) + ": " + message + "\n";
-        send_response(std::move(resp));
+        send_response(std::move(resp), {}, true);
     }
 
     void Session::on_write(const boost::system::error_code& ec) {
         writing_ = false;
         if (closed_) return;
         write_head_.clear();
+        write_body_ = {};
+        write_offset_ = 0;
         write_resp_ = {};
         serving_.reset();
         if (ec) {
@@ -790,15 +886,13 @@ namespace proxy {
         // From here on the Tunnel owns both sockets; this session is finished.
         closed_ = true;
         deadline_.stop();
-        connection_slot_transferred_ = true;
+        header_deadline_.stop();
         ctx_->stats.tunnels++;
         ctx_->stats.active_tunnels++;
         auto ctx = ctx_;
-        auto tunnel = std::make_shared<Tunnel>(std::move(client_), std::move(*tunnel_socket_),
-                                            ctx_->config.tunnel_idle_timeout, id_, [ctx] {
-                                                ctx->stats.active_tunnels--;
-                                                ctx->stats.active_connections--;
-                                            });
+        auto tunnel = std::make_shared<Tunnel>(
+            std::move(client_), std::move(*tunnel_socket_), ctx_->config.tunnel_idle_timeout, id_,
+            [ctx, slot = std::move(slot_)] { ctx->stats.active_tunnels--; });
         if (tunnel_handler_) tunnel_handler_(tunnel);
         tunnel->start(std::move(pending_));
     }
@@ -808,6 +902,7 @@ namespace proxy {
         closed_ = true;
         deadline_.stop();
         shutdown_grace_.stop();
+        header_deadline_.stop();
         if (upstream_) {
             upstream_->cancel();
             upstream_.reset();

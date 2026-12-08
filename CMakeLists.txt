@@ -30,6 +30,7 @@ add_library(proxy_core
     src/cache/cache_control.cpp
     src/cache/http_cache.cpp
     src/proxy/access.cpp
+    src/proxy/auth.cpp
     src/proxy/config.cpp
     src/proxy/upstream.cpp
     src/proxy/upstream_pool.cpp
@@ -74,6 +75,7 @@ if(PROXY_BUILD_TESTS)
         tests/test_http_cache.cpp
         tests/test_config.cpp
         tests/test_access.cpp
+        tests/test_auth.cpp
         tests/test_proxy.cpp
         tests/test_upstream_pool.cpp
     )

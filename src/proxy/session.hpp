@@ -32,8 +32,8 @@ namespace proxy {
     // asynchronous operation holds a reference.
     class Session : public std::enable_shared_from_this<Session> {
     public:
-        Session(boost::asio::ip::tcp::socket socket, std::shared_ptr<ProxyContext> ctx);
-        ~Session();
+        Session(boost::asio::ip::tcp::socket socket, std::shared_ptr<ProxyContext> ctx,
+                std::shared_ptr<ConnectionSlot> slot);
 
         void start();
         void shutdown();
@@ -46,10 +46,12 @@ namespace proxy {
         void on_read(const boost::system::error_code& ec, std::size_t n);
         void process();
         void arm_shutdown_grace();
+        void on_header_timeout();
         bool busy() const { return upstream_ != nullptr || writing_ || connecting_; }
 
         void handle_request(http::Request req);
         void handle_local(const http::Request& req);
+        void send_auth_challenge(int status);
         void handle_connect(const http::Request& req);
         void start_tunnel();
 
@@ -69,11 +71,13 @@ namespace proxy {
         void on_stream_write(const boost::system::error_code& ec);
         void store_streamed_response();
 
-        void prepare_head(http::Response& resp, std::string_view cache_status);
+        void prepare_head(http::Response& resp, std::string_view cache_status, bool generated = false);
         void log_access(int status, std::uint64_t body_bytes, std::string_view cache_status);
-        void send_response(http::Response resp, std::string_view cache_status = {});
-        void write_response(http::Response head, std::string_view body, std::string_view cache_status);
+        void send_response(http::Response resp, std::string_view cache_status = {}, bool generated = false);
+        void write_response(http::Response head, std::string_view body, std::string_view cache_status,
+                            bool generated = false);
         void send_error(int status, const std::string& message);
+        void on_write_block(const boost::system::error_code& ec);
         void on_write(const boost::system::error_code& ec);
         void after_response();
         void close();
@@ -82,6 +86,9 @@ namespace proxy {
         std::shared_ptr<ProxyContext> ctx_;
         Deadline deadline_;
         Deadline shutdown_grace_;
+        Deadline header_deadline_;
+        bool header_timer_armed_ = false;
+        bool header_bytes_pending_ = false;  // part of a request's headers has been received
         bool grace_armed_ = false;
         std::uint64_t id_;
         std::string peer_;
@@ -105,6 +112,8 @@ namespace proxy {
         // Response being written. The body is not copied into a write buffer:
         // it is referenced from write_resp_, serving_ (a cache entry) or stream_data_.
         std::string write_head_;
+        std::string_view write_body_;
+        std::size_t write_offset_ = 0;
         http::Response write_resp_;
         cache::EntryPtr serving_;
 
@@ -130,7 +139,7 @@ namespace proxy {
         bool connecting_ = false;
         bool tunnel_pending_ = false;  // tunnel waits for an outstanding read to finish
 
-        bool connection_slot_transferred_ = false;
+        std::shared_ptr<ConnectionSlot> slot_;
         bool closed_ = false;
     };
 

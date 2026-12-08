@@ -13,7 +13,9 @@ WORK_DIR="$(mktemp -d)"
 SERVER_PID=""
 PROXY_PID=""
 NOCACHE_PROXY_PID=""
+EXTRA_PIDS=()
 cleanup() {
+    for pid in "${EXTRA_PIDS[@]}"; do kill "$pid" 2>/dev/null || true; done
     [[ -z "$PROXY_PID" ]] || kill "$PROXY_PID" 2>/dev/null || true
     [[ -z "$NOCACHE_PROXY_PID" ]] || kill "$NOCACHE_PROXY_PID" 2>/dev/null || true
     [[ -z "$SERVER_PID" ]] || kill "$SERVER_PID" 2>/dev/null || true
@@ -102,6 +104,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self.wfile.write(b"67890")
             except (BrokenPipeError, ConnectionResetError):
                 pass
+        elif self.path == "/large-cacheable":
+            body = bytes(range(256)) * (7 * 4096)  # 7 MiB, fits --max-object 8
+            self.send_body(200, body, [("Cache-Control", "max-age=600")])
         elif self.path.startswith("/big"):
             size = 24 * 1024 * 1024
             block = bytes(range(256)) * 4096
@@ -164,6 +169,17 @@ wait_for python3 -c 'import socket, sys; socket.create_connection(("127.0.0.1", 
     "$ECHO_PORT" || fail "echo server did not start"
 wait_for curl --noproxy '' -sS --max-time 1 "$PROXY/__proxy/stats" || fail "proxy did not start"
 pcurl() { curl --noproxy '' -sS --max-time 10 -x "$PROXY" "$@"; }
+
+# Starts another proxy instance: start_proxy PORT LOG_NAME [options...]
+start_proxy() {
+    local port="$1" log="$2"
+    shift 2
+    "$PROXY_BIN" --listen 127.0.0.1 --port "$port" --threads 2 --log-level debug "$@" \
+        > "$WORK_DIR/$log.log" 2>&1 &
+    EXTRA_PIDS+=($!)
+    wait_for curl --noproxy '' -sS --max-time 1 "http://127.0.0.1:$port/__proxy/stats" \
+        || fail "proxy $log did not start"
+}
 
 echo "1. conditional revalidation with 304"
 pcurl -D "$WORK_DIR/revalidate1.headers" -o "$WORK_DIR/revalidate1.body" "$ORIGIN/revalidate"
@@ -323,5 +339,101 @@ block = bytes(range(256)) * 4096
 if any(data[i:i + len(block)] != block[: len(data) - i] for i in range(0, len(data), len(block))):
     raise SystemExit("large response content changed in transit")
 PY2
+
+echo "13. clients trickling their headers (slowloris) cannot hold the connection slots"
+SLOWLORIS_PORT="${SLOWLORIS_PORT:-18183}"
+start_proxy "$SLOWLORIS_PORT" slowloris --max-connections 2 --header-timeout 2 --idle-timeout 60
+python3 - "$SLOWLORIS_PORT" "$ORIGIN_PORT" <<'PY'
+import socket, sys, threading, time
+proxy_port, origin_port = map(int, sys.argv[1:3])
+
+def request():
+    sock = socket.create_connection(("127.0.0.1", proxy_port), timeout=5)
+    sock.sendall((f"GET http://127.0.0.1:{origin_port}/vary HTTP/1.1\r\n"
+                  f"Host: 127.0.0.1:{origin_port}\r\nConnection: close\r\n\r\n").encode())
+    data = b""
+    while True:
+        chunk = sock.recv(4096)
+        if not chunk:
+            break
+        data += chunk
+    sock.close()
+    return data.split(b"\r\n", 1)[0]
+
+# Two attackers take every slot and send one header byte every 0.5 s, which
+# the idle timeout (60 s) alone would allow forever.
+answers = []
+def attacker():
+    sock = socket.create_connection(("127.0.0.1", proxy_port), timeout=10)
+    sock.sendall(b"GET http://127.0.0.1:1/ HTTP/1.1\r\nX-Slow: ")
+    sock.setblocking(False)
+    deadline = time.time() + 8
+    data = b""
+    while time.time() < deadline:
+        try:
+            chunk = sock.recv(4096)
+            if not chunk:
+                break
+            data += chunk
+        except BlockingIOError:
+            try:
+                sock.send(b"x")
+            except OSError:
+                break
+            time.sleep(0.5)
+        except OSError:
+            break
+    answers.append(data.split(b"\r\n", 1)[0])
+    sock.close()
+
+threads = [threading.Thread(target=attacker) for _ in range(2)]
+for t in threads:
+    t.start()
+time.sleep(0.5)
+status = request()
+if not status.startswith(b"HTTP/1.1 503"):
+    raise RuntimeError(f"expected 503 while the slots are held, got {status!r}")
+for t in threads:
+    t.join()
+if answers != [b"HTTP/1.1 408 Request Timeout"] * 2:
+    raise RuntimeError(f"trickling clients were not cut off with 408: {answers!r}")
+status = request()
+if not status.startswith(b"HTTP/1.1 200"):
+    raise RuntimeError(f"slots were not released after the header timeout: {status!r}")
+PY
+
+echo "14. a slow client receives a large cache hit completely"
+SLOWCLIENT_PORT="${SLOWCLIENT_PORT:-18184}"
+start_proxy "$SLOWCLIENT_PORT" slow-client --idle-timeout 2
+curl --noproxy '' -sS --max-time 10 -x "http://127.0.0.1:$SLOWCLIENT_PORT" -o /dev/null "$ORIGIN/large-cacheable" \
+    || fail "priming the large cached object failed"
+# About 3.5 s at 2 MB/s, longer than --idle-timeout 2: the timeout must measure
+# the client's progress, not the duration of the whole response.
+curl --noproxy '' -sS --max-time 20 --limit-rate 2M -x "http://127.0.0.1:$SLOWCLIENT_PORT" \
+    -D "$WORK_DIR/slow-client.headers" -o "$WORK_DIR/slow-client.body" "$ORIGIN/large-cacheable" \
+    || fail "slow client did not receive the whole cache hit"
+grep -qi '^X-Cache: HIT' "$WORK_DIR/slow-client.headers" || fail "large object was not served from the cache"
+[[ "$(stat -c %s "$WORK_DIR/slow-client.body")" == "$((7 * 1024 * 1024))" ]] || fail "slow client got a truncated body"
+
+echo "15. Proxy-Authorization: Basic with --auth-file, and the protected statistics"
+AUTH_PORT="${AUTH_PORT:-18185}"
+AUTH_PROXY="http://127.0.0.1:$AUTH_PORT"
+printf '# test users\nalice:s3cret:with-colon\n' > "$WORK_DIR/credentials"
+"$PROXY_BIN" --listen 127.0.0.1 --port "$AUTH_PORT" --threads 2 --log-level debug \
+    --auth-file "$WORK_DIR/credentials" --connect-ports "$ORIGIN_PORT" > "$WORK_DIR/auth.log" 2>&1 &
+EXTRA_PIDS+=($!)
+wait_for curl --noproxy '' -sS --max-time 1 -o /dev/null "$AUTH_PROXY/__proxy/stats" || fail "auth proxy did not start"
+acurl() { curl --noproxy '' -sS --max-time 10 -o /dev/null -w '%{http_code}' "$@"; }
+[[ "$(acurl -x "$AUTH_PROXY" "$ORIGIN/vary")" == "407" ]] || fail "request without credentials was not refused"
+[[ "$(acurl -x "$AUTH_PROXY" -U alice:wrong "$ORIGIN/vary")" == "407" ]] || fail "wrong password was accepted"
+[[ "$(acurl -x "$AUTH_PROXY" -U 'alice:s3cret:with-colon' "$ORIGIN/vary")" == "200" ]] \
+    || fail "valid credentials were refused"
+# --proxytunnel sends CONNECT with the credentials, then the request inside the tunnel.
+[[ "$(acurl -x "$AUTH_PROXY" -p -U 'alice:s3cret:with-colon' "$ORIGIN/vary")" == "200" ]] \
+    || fail "authenticated CONNECT failed"
+[[ "$(acurl -x "$AUTH_PROXY" -p "$ORIGIN/vary" 2>/dev/null)" != "200" ]] || fail "CONNECT without credentials was allowed"
+[[ "$(acurl "$AUTH_PROXY/__proxy/stats")" == "401" ]] || fail "statistics were readable without credentials"
+[[ "$(acurl -u 'alice:s3cret:with-colon' "$AUTH_PROXY/__proxy/stats")" == "200" ]] \
+    || fail "statistics refused valid credentials"
 
 echo "integration test passed"

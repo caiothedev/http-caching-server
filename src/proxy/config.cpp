@@ -28,9 +28,18 @@ namespace proxy {
             << "      --cache-size MB      total cache size in MiB (default 64)\n"
             << "      --max-object MB      largest cacheable response in MiB (default 8)\n"
             << "      --max-connections N  maximum simultaneous clients (default 16)\n"
+            << "      --max-connections-per-client N\n"
+            << "                           maximum simultaneous connections from one client\n"
+            << "                           address, 0 = no limit (default 0)\n"
+            << "      --allow-clients LIST comma separated client addresses or networks that may\n"
+            << "                           use the proxy, e.g. 10.0.0.0/8,::1 (default: any client)\n"
             << "      --max-body MB        maximum request/response body in MiB (default 8)\n"
             << "      --no-cache           disable the cache (pure forwarding proxy)\n"
+            << "      --max-stale-on-error SEC\n"
+            << "                           how stale a cached response may be when served because\n"
+            << "                           the origin failed, 0 disables (default 86400)\n"
             << "      --timeout SEC        upstream total and inactivity timeout (default 30)\n"
+            << "      --header-timeout SEC time allowed to receive a request's headers (default 15)\n"
             << "      --idle-timeout SEC   idle keep-alive client timeout (default 60)\n"
             << "      --tunnel-timeout SEC idle CONNECT tunnel timeout (default 300)\n"
             << "      --pool-size N        idle keep-alive connections kept to origins,\n"
@@ -39,6 +48,14 @@ namespace proxy {
             << "                           how long an idle origin connection is kept (default 15)\n"
             << "      --connect-ports LIST comma separated ports allowed for CONNECT,\n"
             << "                           or 'any' (default 443)\n"
+            << "      --allow-hosts LIST   comma separated destination hosts that may be contacted;\n"
+            << "                           '*.example.com' matches subdomains (default: any host)\n"
+            << "      --block-private      refuse destinations that resolve to loopback, private,\n"
+            << "                           link-local or other non-public addresses\n"
+            << "      --auth-file PATH     require Proxy-Authorization: Basic with one of the\n"
+            << "                           user:password lines of this file\n"
+            << "      --stats MODE         /__proxy/stats access: on | off | auth (default: auth\n"
+            << "                           with --auth-file, otherwise on)\n"
             << "      --log-level LEVEL    debug | info | warn | error (default info)\n"
             << "  -h, --help               show this help\n";
         return os.str();
@@ -47,6 +64,7 @@ namespace proxy {
     ParseOutcome parse_command_line(int argc, char** argv) {
         Config cfg;
         ParseOutcome outcome;
+        bool stats_set = false;
         const char* program = argc > 0 ? argv[0] : "http_proxy";
 
         auto error = [&](const std::string& msg) {
@@ -89,6 +107,20 @@ namespace proxy {
             } else if (arg == "--max-connections") {
                 if (!next() || !parse_number(value, 1, 1024, n)) return error("invalid --max-connections");
                 cfg.max_connections = static_cast<std::size_t>(n);
+            } else if (arg == "--max-connections-per-client") {
+                if (!next() || !parse_number(value, 0, 1024, n))
+                    return error("invalid --max-connections-per-client");
+                cfg.clients.max_per_client = static_cast<std::size_t>(n);
+            } else if (arg == "--allow-clients") {
+                if (!next()) return error("missing value for --allow-clients");
+                cfg.clients.allowed_clients.clear();
+                for (auto item : util::split_list(value)) {
+                    IpNetwork network;
+                    if (!parse_network(item, network))
+                        return error("invalid --allow-clients entry: " + std::string(item));
+                    cfg.clients.allowed_clients.push_back(network);
+                }
+                if (cfg.clients.allowed_clients.empty()) return error("invalid --allow-clients");
             } else if (arg == "--max-body") {
                 if (!next() || !parse_number(value, 1, 128, n)) return error("invalid --max-body");
                 cfg.limits.max_body_bytes = static_cast<std::size_t>(n) * 1024 * 1024;
@@ -110,6 +142,9 @@ namespace proxy {
             } else if (arg == "--idle-timeout") {
                 if (!next() || !parse_number(value, 1, 3600, n)) return error("invalid --idle-timeout");
                 cfg.client_idle_timeout = std::chrono::seconds(n);
+            } else if (arg == "--header-timeout") {
+                if (!next() || !parse_number(value, 1, 3600, n)) return error("invalid --header-timeout");
+                cfg.header_timeout = std::chrono::seconds(n);
             } else if (arg == "--tunnel-timeout") {
                 if (!next() || !parse_number(value, 1, 86400, n)) return error("invalid --tunnel-timeout");
                 cfg.tunnel_idle_timeout = std::chrono::seconds(n);
@@ -141,6 +176,18 @@ namespace proxy {
                 if (cfg.access.allowed_hosts.empty()) return error("invalid --allow-hosts");
             } else if (arg == "--block-private") {
                 cfg.access.block_private = true;
+            } else if (arg == "--auth-file") {
+                if (!next() || value.empty()) return error("missing value for --auth-file");
+                std::string message;
+                if (!load_credentials(std::string(value), cfg.credentials, message))
+                    return error("invalid --auth-file: " + message);
+            } else if (arg == "--stats") {
+                if (!next()) return error("missing value for --stats");
+                if (value == "on") cfg.stats_access = StatsAccess::Public;
+                else if (value == "off") cfg.stats_access = StatsAccess::Off;
+                else if (value == "auth") cfg.stats_access = StatsAccess::Authenticated;
+                else return error("invalid --stats (expected on, off or auth)");
+                stats_set = true;
             } else if (arg == "--log-level") {
                 if (!next()) return error("missing value for --log-level");
                 auto level = log::parse_level(value);
@@ -149,6 +196,12 @@ namespace proxy {
             } else {
                 return error("unknown option: " + std::string(arg));
             }
+        }
+
+        // With credentials, the statistics are protected unless asked otherwise.
+        if (!stats_set && cfg.credentials.enabled()) cfg.stats_access = StatsAccess::Authenticated;
+        if (cfg.stats_access == StatsAccess::Authenticated && !cfg.credentials.enabled()) {
+            return error("--stats auth requires --auth-file");
         }
 
         // Cache entries cannot exceed either the cache capacity or parser body limit.

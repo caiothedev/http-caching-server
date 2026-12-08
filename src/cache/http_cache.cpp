@@ -86,7 +86,7 @@ namespace proxy::cache {
         if (resp.headers.contains("Set-Cookie") && !resp_cc.is_public) return false;
 
         bool explicit_freshness =
-        resp_cc.max_age || resp_cc.s_maxage || resp.headers.contains("Expires") || resp_cc.is_public;
+            resp_cc.max_age || resp_cc.s_maxage || resp.headers.contains("Expires") || resp_cc.is_public;
         if (explicit_freshness) return true;
 
         // Without explicit freshness we need a cacheable-by-default status and a
@@ -96,7 +96,7 @@ namespace proxy::cache {
     }
 
     Seconds freshness_lifetime(const http::Response& resp, Clock::time_point response_time,
-                            Seconds max_heuristic) {
+                                Seconds max_heuristic) {
         auto cc = parse_cache_control(resp.headers.get_combined("Cache-Control"));
         if (cc.s_maxage) return Seconds{*cc.s_maxage};
         if (cc.max_age) return Seconds{*cc.max_age};
@@ -123,8 +123,8 @@ namespace proxy::cache {
 
     bool is_conditional(const http::Request& req) {
         return req.headers.contains("If-None-Match") || req.headers.contains("If-Modified-Since") ||
-            req.headers.contains("If-Match") || req.headers.contains("If-Unmodified-Since") ||
-            req.headers.contains("If-Range") || req.headers.contains("Range");
+                req.headers.contains("If-Match") || req.headers.contains("If-Unmodified-Since") ||
+                req.headers.contains("If-Range") || req.headers.contains("Range");
     }
 
     bool may_serve_stale_on_error(const CacheEntry& entry, const http::Request& req, Clock::time_point now,

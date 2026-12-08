@@ -949,3 +949,282 @@ TEST_CASE("must-revalidate and --max-stale-on-error 0 forbid serving stale on er
         CHECK(resp->status == 503);
     }
 }
+
+TEST_CASE("a client trickling its headers is answered 408 after the header timeout", "[proxy][timeout]") {
+    proxy::Config config;
+    config.header_timeout = 1s;
+    config.client_idle_timeout = 60s;
+    ProxyHarness proxy(config);
+
+    auto client = proxy.connect();
+    send(client, "GET http://127.0.0.1:1/ HTTP/1.1\r\nX-Slow: ");
+    // One byte every 200 ms keeps the idle timeout from firing, but not the header timeout.
+    auto start = std::chrono::steady_clock::now();
+    while (!wait_readable(client, 200ms)) {
+        REQUIRE(std::chrono::steady_clock::now() - start < 4s);
+        send(client, "x");
+    }
+    auto elapsed = std::chrono::steady_clock::now() - start;
+    CHECK(elapsed >= 900ms);
+
+    auto resp = read_response(client);
+    REQUIRE(resp);
+    CHECK(resp->status == 408);
+    CHECK(header(*resp, "Connection") == "close");
+    CHECK(proxy.ctx->stats.header_timeouts == 1);
+}
+
+TEST_CASE("a connection that sends nothing is closed after the header timeout", "[proxy][timeout]") {
+    proxy::Config config;
+    config.header_timeout = 1s;
+    config.client_idle_timeout = 60s;
+    ProxyHarness proxy(config);
+
+    auto client = proxy.connect();
+    std::array<char, 4096> buffer{};
+    boost::system::error_code ec;
+    auto n = read_some(client, buffer, ec);
+    CHECK(n == 0);
+    CHECK(ec == asio::error::eof);
+}
+
+TEST_CASE("the header timeout only counts while a request's headers are arriving", "[proxy][timeout]") {
+    FakeOrigin origin(FakeOrigin::http([](const proxy::http::Request&, tcp::socket& s) {
+        send(s, http_response(200, "ok", "Cache-Control: no-store\r\n"));
+    }));
+    proxy::Config config;
+    config.header_timeout = 1s;
+    config.client_idle_timeout = 60s;
+    ProxyHarness proxy(config);
+
+    auto client = proxy.connect();
+    std::string leftover;
+    send(client, get(origin.url("/first")));
+    auto first = read_response(client, leftover);
+    REQUIRE(first);
+    CHECK(first->status == 200);
+
+    // Idle between requests longer than the header timeout: only the idle timeout applies.
+    std::this_thread::sleep_for(1500ms);
+    send(client, get(origin.url("/second")));
+    auto second = read_response(client, leftover);
+    REQUIRE(second);
+    CHECK(second->status == 200);
+    CHECK(proxy.ctx->stats.header_timeouts == 0);
+}
+
+TEST_CASE("a slow client receives a large cache hit as long as it keeps reading", "[proxy][timeout]") {
+    // 16 MiB: more than the kernel buffers (about 4 MiB) plus what the client
+    // reads within one idle timeout, so the write is still in progress when an
+    // idle timeout measured from the start of the response would expire.
+    const std::string body(16 * 1024 * 1024, 'c');
+    FakeOrigin origin(FakeOrigin::http([&](const proxy::http::Request&, tcp::socket& s) {
+        send(s, http_response(200, body, "Cache-Control: max-age=600\r\n"));
+    }));
+    proxy::Config config;
+    config.client_idle_timeout = 3s;
+    config.limits.max_body_bytes = 32 * 1024 * 1024;
+    config.cache.max_bytes = 64 * 1024 * 1024;
+    config.cache.max_entry_bytes = 32 * 1024 * 1024;
+    ProxyHarness proxy(config);
+
+    {
+        auto prime = proxy.connect();
+        send(prime, get(origin.url("/large")));
+        auto resp = read_response(prime);
+        REQUIRE(resp);
+        REQUIRE(resp->body.size() == body.size());
+    }
+
+    // A small receive buffer keeps the client side from absorbing the
+    // response, so the proxy's writes progress only as fast as the client reads.
+    asio::io_context io;
+    tcp::socket client(io);
+    client.open(tcp::v4());
+    client.set_option(asio::socket_base::receive_buffer_size(16 * 1024));
+    client.connect(tcp::endpoint(asio::ip::make_address("127.0.0.1"), proxy.port));
+    send(client, get(origin.url("/large")));
+
+    // Read at about 2 MB/s: the whole transfer takes longer than the idle timeout.
+    constexpr double kBytesPerSecond = 2.0 * 1024 * 1024;
+    std::string received;
+    std::array<char, 4096> buffer{};
+    const auto start = std::chrono::steady_clock::now();
+    for (;;) {
+        boost::system::error_code ec;
+        auto n = read_some(client, buffer, ec);
+        received.append(buffer.data(), n);
+        if (ec) break;
+        auto end = received.find("\r\n\r\n");
+        if (end != std::string::npos && received.size() - end - 4 >= body.size()) break;
+        auto due = start + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                               std::chrono::duration<double>(received.size() / kBytesPerSecond));
+        std::this_thread::sleep_until(due);
+    }
+    auto elapsed = std::chrono::steady_clock::now() - start;
+    auto end = received.find("\r\n\r\n");
+    REQUIRE(end != std::string::npos);
+    CHECK(received.find("X-Cache: HIT") < end);
+    CHECK(received.size() - end - 4 == body.size());
+    CHECK(elapsed > config.client_idle_timeout);
+}
+
+TEST_CASE("clients outside --allow-clients get 403 Forbidden", "[proxy][clients]") {
+    proxy::Config config;
+    proxy::IpNetwork network;
+    REQUIRE(proxy::parse_network("10.0.0.0/8", network));
+    config.clients.allowed_clients = {network};
+    ProxyHarness proxy(config);
+
+    auto client = proxy.connect();
+    send(client, "GET /__proxy/stats HTTP/1.1\r\nHost: proxy\r\n\r\n");
+    auto resp = read_response(client);
+    REQUIRE(resp);
+    CHECK(resp->status == 403);
+    CHECK(proxy.ctx->stats.denied_clients == 1);
+    CHECK(proxy.ctx->stats.requests == 0);
+
+    REQUIRE(proxy::parse_network("127.0.0.0/8", network));
+    proxy::Config allowed;
+    allowed.clients.allowed_clients = {network};
+    ProxyHarness local(allowed);
+    auto ok = local.connect();
+    send(ok, "GET /__proxy/stats HTTP/1.1\r\nHost: proxy\r\n\r\n");
+    auto stats = read_response(ok);
+    REQUIRE(stats);
+    CHECK(stats->status == 200);
+}
+
+TEST_CASE("connections over the per-client limit get 503 and the slot is released on close",
+          "[proxy][clients]") {
+    FakeOrigin echo_server(echo);
+    proxy::Config config;
+    config.clients.max_per_client = 1;
+    config.connect_ports = {echo_server.port()};
+    ProxyHarness proxy(config);
+    const std::string stats = "GET /__proxy/stats HTTP/1.1\r\nHost: proxy\r\n\r\n";
+
+    // The slot is held by a CONNECT tunnel, then by nothing once it closes.
+    {
+        auto tunnel = proxy.connect();
+        auto authority = "127.0.0.1:" + std::to_string(echo_server.port());
+        send(tunnel, "CONNECT " + authority + " HTTP/1.1\r\nHost: " + authority + "\r\n\r\n");
+        REQUIRE(read_head(tunnel).rfind("HTTP/1.1 200", 0) == 0);
+
+        auto second = proxy.connect();
+        send(second, stats);
+        auto resp = read_response(second);
+        REQUIRE(resp);
+        CHECK(resp->status == 503);
+        CHECK(header(*resp, "Retry-After") == "1");
+        CHECK(proxy.ctx->stats.rejected_per_client == 1);
+        CHECK(proxy.ctx->stats.rejected_connections == 0);
+    }
+
+    // The tunnel is gone: a new connection from the same address is admitted.
+    auto deadline = std::chrono::steady_clock::now() + 5s;
+    while (proxy.ctx->stats.active_connections != 0 || proxy.ctx->tracked_clients() != 0) {
+        REQUIRE(std::chrono::steady_clock::now() < deadline);
+        std::this_thread::sleep_for(10ms);
+    }
+    auto third = proxy.connect();
+    send(third, stats);
+    auto resp = read_response(third);
+    REQUIRE(resp);
+    CHECK(resp->status == 200);
+}
+
+namespace {
+    proxy::Config with_credentials() {
+        proxy::Config config;
+        config.credentials.entries = {"alice:secret"};
+        config.stats_access = proxy::StatsAccess::Authenticated;
+        return config;
+    }
+    const std::string kAliceBasic = "Basic YWxpY2U6c2VjcmV0";  // alice:secret
+}  // namespace
+
+TEST_CASE("with --auth-file, proxied requests need Proxy-Authorization", "[proxy][auth]") {
+    std::optional<proxy::http::Request> seen;
+    FakeOrigin origin(FakeOrigin::http([&](const proxy::http::Request& req, tcp::socket& s) {
+        seen = req;
+        send(s, http_response(200, "ok", "Cache-Control: no-store\r\n"));
+    }));
+    auto config = with_credentials();
+    ProxyHarness proxy(config);
+
+    auto client = proxy.connect();
+    std::string leftover;
+    send(client, get(origin.url("/private")));
+    auto denied = read_response(client, leftover);
+    REQUIRE(denied);
+    CHECK(denied->status == 407);
+    CHECK(header(*denied, "Proxy-Authenticate").rfind("Basic realm=", 0) == 0);
+    CHECK(header(*denied, "Connection") == "keep-alive");  // the client can retry on the same connection
+
+    send(client, get(origin.url("/private"), "Proxy-Authorization: Basic YWxpY2U6d3Jvbmc=\r\n"));
+    auto wrong = read_response(client, leftover);
+    REQUIRE(wrong);
+    CHECK(wrong->status == 407);
+    CHECK_FALSE(seen);
+
+    send(client, get(origin.url("/private"), "Proxy-Authorization: " + kAliceBasic + "\r\n"));
+    auto ok = read_response(client, leftover);
+    REQUIRE(ok);
+    CHECK(ok->status == 200);
+    REQUIRE(seen);
+    CHECK_FALSE(seen->headers.contains("Proxy-Authorization"));  // never forwarded to the origin
+    CHECK(proxy.ctx->stats.auth_failures == 2);
+}
+
+TEST_CASE("with --auth-file, CONNECT needs Proxy-Authorization", "[proxy][auth]") {
+    FakeOrigin echo_server(echo);
+    auto config = with_credentials();
+    config.connect_ports = {echo_server.port()};
+    ProxyHarness proxy(config);
+    auto authority = "127.0.0.1:" + std::to_string(echo_server.port());
+
+    auto denied = proxy.connect();
+    send(denied, "CONNECT " + authority + " HTTP/1.1\r\nHost: " + authority + "\r\n\r\n");
+    CHECK(read_head(denied).rfind("HTTP/1.1 407", 0) == 0);
+
+    auto allowed = proxy.connect();
+    send(allowed, "CONNECT " + authority + " HTTP/1.1\r\nHost: " + authority +
+                      "\r\nProxy-Authorization: " + kAliceBasic + "\r\n\r\n");
+    CHECK(read_head(allowed).rfind("HTTP/1.1 200", 0) == 0);
+}
+
+TEST_CASE("the stats option controls access to the statistics endpoint", "[proxy][auth]") {
+    const std::string request = "GET /__proxy/stats HTTP/1.1\r\nHost: proxy\r\n";
+    {
+        proxy::Config config;
+        config.stats_access = proxy::StatsAccess::Off;
+        ProxyHarness proxy(config);
+        auto client = proxy.connect();
+        send(client, request + "\r\n");
+        auto resp = read_response(client);
+        REQUIRE(resp);
+        CHECK(resp->status == 404);
+    }
+    {
+        ProxyHarness proxy(with_credentials());
+        auto client = proxy.connect();
+        std::string leftover;
+        send(client, request + "\r\n");
+        auto denied = read_response(client, leftover);
+        REQUIRE(denied);
+        CHECK(denied->status == 401);
+        CHECK(header(*denied, "WWW-Authenticate").rfind("Basic realm=", 0) == 0);
+
+        send(client, request + "Authorization: " + kAliceBasic + "\r\n\r\n");
+        auto ok = read_response(client, leftover);
+        REQUIRE(ok);
+        CHECK(ok->status == 200);
+        CHECK(ok->body.find("\"auth_failures\": 1") != std::string::npos);
+
+        send(client, request + "Proxy-Authorization: " + kAliceBasic + "\r\n\r\n");
+        auto via_proxy_header = read_response(client, leftover);
+        REQUIRE(via_proxy_header);
+        CHECK(via_proxy_header->status == 200);
+    }
+}

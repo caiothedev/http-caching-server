@@ -10,9 +10,16 @@
 #include "cache/http_cache.hpp"
 #include "http/parser.hpp"
 #include "proxy/access.hpp"
+#include "proxy/auth.hpp"
 #include "util/logger.hpp"
 
 namespace proxy {
+
+    enum class StatsAccess {
+        Public,         // anyone who can connect
+        Off,            // 404
+        Authenticated,  // requires the --auth-file credentials
+    };
 
     struct Config {
         std::string listen_address = "127.0.0.1";
@@ -22,6 +29,7 @@ namespace proxy {
 
         std::chrono::seconds upstream_timeout{30};
         std::chrono::seconds client_idle_timeout{60};
+        std::chrono::seconds header_timeout{15};
         std::chrono::seconds tunnel_idle_timeout{300};
 
         std::size_t pool_size = 32;
@@ -32,6 +40,9 @@ namespace proxy {
 
         // Destinations that may be contacted (forwarding and CONNECT).
         AccessPolicy access;
+        ClientPolicy clients;
+        Credentials credentials;
+        StatsAccess stats_access = StatsAccess::Public;
 
         bool cache_enabled = true;
         cache::CacheOptions cache;
