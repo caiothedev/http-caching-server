@@ -12,14 +12,20 @@ Security fixes are intended for the latest code on the `main` branch. This proje
 
 The default listener is `127.0.0.1:8080`, which limits access to the local machine. Changing the bind address to `0.0.0.0` or another externally reachable interface can expose the proxy to every host that can reach that interface.
 
-The proxy currently has:
+The proxy offers, all disabled by default:
 
-- No client authentication.
-- No user or IP access-control list.
-- No per-client authorization, quotas, or rate limiting.
-- No TLS termination for the client-to-proxy connection.
+- HTTP Basic proxy authentication against a static `user:password` file (`--auth-file`).
+- A client IP/network allowlist (`--allow-clients`).
+- A per-client simultaneous connection limit (`--max-connections-per-client`).
+- A request header timeout against slow-header (slowloris) clients (`--header-timeout`, 15 s by default, always on).
 
-Anyone who can connect to an exposed listener can submit requests through it. Do not expose it directly to the public internet or an untrusted network.
+It does not have:
+
+- TLS termination for the client-to-proxy connection, so Basic credentials travel base64-encoded, effectively in clear text.
+- Per-user authorization, quotas, or request rate limiting.
+- Hashed passwords or reloading of the credentials file; the file is read once at startup and kept in memory.
+
+Without `--auth-file` and `--allow-clients`, anyone who can connect to an exposed listener can submit requests through it. Even with them, do not expose it directly to the public internet or an untrusted network.
 
 ## CONNECT restrictions
 
@@ -33,7 +39,14 @@ The port restriction is not a destination allowlist: it does not restrict destin
 
 `--allow-hosts` limits forwarding and CONNECT to listed hosts (`*.example.com` matches subdomains). `--block-private` refuses destinations whose resolved addresses are loopback, private, link-local (including `169.254.169.254` cloud metadata), CGNAT, multicast or otherwise non-public; the check runs after DNS resolution and the proxy only connects to approved addresses, which mitigates server-side request forgery (SSRF) against internal services. Both are disabled by default. They complement, and do not replace, egress firewall rules or an isolated network.
 
-Clients beyond `--max-connections` receive `503 Service Unavailable`; at most 64 such answers are in progress at once, further connections are closed immediately.
+Clients beyond `--max-connections` or `--max-connections-per-client` receive `503 Service Unavailable`, and clients outside `--allow-clients` receive `403 Forbidden`, before any request is read; at most 64 such answers are in progress at once, further connections are closed immediately.
+
+## Authentication
+
+With `--auth-file`, every forwarded request and every CONNECT needs valid `Proxy-Authorization: Basic` credentials (`407` otherwise). The header is removed before forwarding. Checks run in constant time with respect to where the supplied credentials differ and go through every entry, so timing does not reveal which entry matched. Failures are logged with the client address and counted in `auth_failures`.
+
+- Keep the credentials file readable only by the user running the proxy (`chmod 600`), and do not reuse these passwords elsewhere.
+- Basic credentials can be read by anyone who observes the client-to-proxy traffic; use it on trusted networks or inside a protected transport (VPN, SSH tunnel).
 
 After the tunnel is established, the proxy relays bytes and does not inspect or cache the encrypted application traffic.
 
@@ -42,7 +55,7 @@ After the tunnel is established, the proxy relays bytes and does not inspect or 
 - Ordinary HTTP forwarding is not encrypted between the client and this proxy. Use a trusted network or a protected transport layer when that connection crosses a network boundary.
 - Cached responses are held in process memory. The cache is shared between clients of this proxy; response storage follows the implemented shared-cache rules, including restrictions for `private`, `no-store`, authenticated requests, `Set-Cookie`, and `Vary: *`.
 - Do not treat the cache as a confidentiality boundary between mutually untrusted users. Do not enable public access without reviewing the data that may pass through the proxy.
-- The `/__proxy/stats` endpoint has no authentication. It reports operational counters and cache statistics to any client able to reach the listener. It is served with `Cache-Control: no-store`.
+- The `/__proxy/stats` endpoint reports operational counters and cache statistics. Without `--auth-file` it is public (`--stats on`); with `--auth-file` it requires the same credentials by default (`--stats auth`, `401` otherwise). `--stats off` disables it. It is served with `Cache-Control: no-store`.
 - Access logs include the client endpoint, request method and URL, response status, response size, cache result, and elapsed time. URLs can contain sensitive information; protect log output accordingly.
 
 ## Parser and resource limits
@@ -56,7 +69,7 @@ The cache has a configurable total capacity and maximum object size. The connect
 ## Deployment checklist
 
 - Keep the listener bound to `127.0.0.1` unless remote access is explicitly required.
-- If remote access is required, place the proxy behind a trusted network boundary and enforce authentication, authorization, and network access controls externally.
+- If remote access is required, enable `--auth-file`, `--allow-clients` and `--max-connections-per-client`, and still place the proxy behind a trusted network boundary with network access controls.
 - Enable `--block-private`, and `--allow-hosts` when the set of destinations is known, on any listener reachable by untrusted clients.
 - Restrict outbound traffic with firewall rules as well; `--connect-ports` alone is not a host/IP allowlist.
 - Keep the default CONNECT port restriction unless additional ports are required.

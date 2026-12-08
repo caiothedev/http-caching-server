@@ -39,11 +39,15 @@ An HTTP proxy server with a caching system, developed in C++ as a study project,
 - Client keep-alive, `Expect: 100-continue`, hop-by-hop header removal, `Via`, loop detection
 - Bounded simultaneous client connections (including CONNECT tunnels) and per-message body size, with a 128 MiB aggregate in-flight body budget; clients over the limit get `503 Service Unavailable` with `Retry-After`
 - Destination access policy: host allowlist (`--allow-hosts`, with `*.example.com` wildcards) and optional refusal of loopback/private/link-local addresses after DNS resolution (`--block-private`), for both forwarding and CONNECT
+- Client access control: address/network allowlist (`--allow-clients`, e.g. `10.0.0.0/8,::1`; other clients get `403`) and a per-client connection limit (`--max-connections-per-client`, `503` above it)
+- **Proxy authentication**: `Proxy-Authorization: Basic` checked against a `user:password` file (`--auth-file`); missing or wrong credentials get `407 Proxy Authentication Required`, for forwarding and CONNECT alike
+- Request header timeout (`--header-timeout`): a client trickling its headers (slowloris) gets `408` and a connection that sends nothing is closed, so idle sockets cannot hold the connection slots
+- Large responses (cache hits included) are written in 64 KiB blocks, so a slow client that keeps reading is not cut off by the idle timeout, while one that stops reading is
 - A client that disconnects while the origin is still answering cancels the upstream exchange
 - Accept errors such as `EMFILE` are retried with exponential backoff instead of spinning
 - Separate absolute-duration and inactivity deadlines for upstream exchanges, plus idle-client and tunnel timeouts
 - Graceful SIGINT/SIGTERM shutdown: stop accepting new clients, finish in-flight HTTP responses, and close active CONNECT tunnels
-- Statistics endpoint: `GET /__proxy/stats` (JSON)
+- Statistics endpoint: `GET /__proxy/stats` (JSON), public, disabled or password protected (`--stats on|off|auth`; protected by default when `--auth-file` is set)
 
 ## Build
 
@@ -59,7 +63,8 @@ Build and run the tests:
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
 ctest --test-dir build --output-on-failure
-scripts/smoke_test.sh build/http_proxy   # end-to-end test
+scripts/smoke_test.sh build/http_proxy         # end-to-end test
+scripts/integration_test.sh build/http_proxy   # revalidation, Vary, CONNECT, timeouts, auth...
 ```
 
 AddressSanitizer/UBSan build (recommended while developing):
@@ -86,20 +91,35 @@ curl -x http://127.0.0.1:8080 https://example.com/
 curl http://127.0.0.1:8080/__proxy/stats
 ```
 
-Run `./build/http_proxy --help` for all options. The proxy listens on `127.0.0.1` by default. Be careful with `--listen 0.0.0.0`: anyone on the network could use an open proxy. When exposing it, combine `--allow-hosts` and/or `--block-private` with firewall rules.
+With authentication and client restrictions:
+
+```bash
+printf 'alice:s3cret\n' > users.txt
+./build/http_proxy --listen 0.0.0.0 --auth-file users.txt \
+  --allow-clients 192.168.0.0/16,127.0.0.1 --max-connections-per-client 4 --block-private
+
+curl -x http://127.0.0.1:8080 -U alice:s3cret http://example.com/   # proxy credentials
+curl -u alice:s3cret http://127.0.0.1:8080/__proxy/stats            # protected statistics
+```
+
+Run `./build/http_proxy --help` for all options. The proxy listens on `127.0.0.1` by default. Be careful with `--listen 0.0.0.0`: anyone on the network could use an open proxy. When exposing it, require credentials (`--auth-file`), restrict clients (`--allow-clients`) and destinations (`--allow-hosts`, `--block-private`), and add firewall rules. Basic credentials travel unencrypted between client and proxy, so use them only on trusted networks.
 
 ## Architecture
 
 ```
 src/
 ├── main.cpp              # CLI, io_context + thread pool, signals
-├── util/                 # strings, thread-safe logger
+├── util/                 # strings, base64, thread-safe logger
 ├── http/                 # messages, incremental parser, URLs, HTTP dates
 ├── cache/                # LruCache<K,V>, Cache-Control, RFC 9111 policy (HttpCache)
 └── proxy/
-    ├── server            # acceptor; each connection gets its own strand
+    ├── config            # command-line options
+    ├── access            # destination and client policies (hosts, private addresses, networks)
+    ├── auth              # Basic credentials (--auth-file)
+    ├── server            # acceptor, connection limits; each connection gets its own strand
     ├── session           # lifecycle of one client connection
     ├── upstream          # one request/response exchange with the origin
+    ├── upstream_pool     # idle keep-alive connections to origins
     ├── tunnel            # CONNECT byte relay
     └── deadline.hpp      # steady_timer based timeout watchdog
 tests/                    # Catch2 unit tests and in-process proxy integration tests
@@ -115,7 +135,7 @@ Request flow: `Session` reads and parses → looks up `HttpCache` → *hit*: ans
 - [Architecture](docs/ARCHITECTURE.en.md): layers, concurrency model, request lifecycle, parser, caching policy and timeouts
 - [Contributing](CONTRIBUTING.md): code standards, tests, commits and pull requests
 
-[CI](.github/workflows/ci.yml) builds with GCC and Clang (Release, and Debug with ASan/UBSan), then runs the unit tests and the smoke test on every push to `main` and every pull request.
+[CI](.github/workflows/ci.yml) builds with GCC and Clang (Release, and Debug with ASan/UBSan), checks the formatting of changed lines with `clang-format`, then runs the unit tests, the smoke test and the integration test on every push to `main` and every pull request.
 
 by caiothedev<br />
 #http #server #c++ #proxy #cache

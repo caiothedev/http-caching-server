@@ -10,17 +10,18 @@ Thank you for considering contributing to the **HTTP Caching Proxy Server**! Thi
 
 ```
 .
-├── .github/workflows/ci.yml   # CI: build + tests + smoke test (GCC/Clang, with and without sanitizers)
+├── .github/workflows/ci.yml   # CI: format check + build + unit, smoke and integration tests
 ├── CMakeLists.txt             # proxy_core library, http_proxy executable, proxy_tests
 ├── .clang-format              # code style
 ├── docs/                      # how to run and architecture (en + pt-br)
 ├── scripts/smoke_test.sh      # end-to-end test against a local origin
+├── scripts/integration_test.sh # caching, CONNECT, timeouts and auth against a scripted origin
 ├── src/
 │   ├── main.cpp               # CLI, thread pool, signals
-│   ├── util/                  # strings, logger
+│   ├── util/                  # strings, base64, logger
 │   ├── http/                  # messages, parser, URLs, dates (no I/O)
 │   ├── cache/                 # LRU, Cache-Control, RFC 9111 policy
-│   └── proxy/                 # server, session, upstream, tunnel, deadline, config
+│   └── proxy/                 # server, session, upstream, pool, tunnel, deadline, config, access, auth
 └── tests/                     # Catch2 unit tests (one file per module)
 ```
 
@@ -37,6 +38,7 @@ cmake -S . -B build-asan -DCMAKE_BUILD_TYPE=Debug -DPROXY_ENABLE_SANITIZERS=ON
 cmake --build build-asan -j
 ctest --test-dir build-asan --output-on-failure
 scripts/smoke_test.sh build-asan/http_proxy
+scripts/integration_test.sh build-asan/http_proxy
 ```
 
 4. Create a branch from `main`:
@@ -51,10 +53,16 @@ Suggested prefixes: `feat/`, `fix/`, `docs/`, `test/`, `refactor/`, `ci/`.
 
 - **C++17**, no compiler extensions. Do not add dependencies beyond Boost (headers) and Catch2 without discussing it in an issue first.
 - **No warnings.** The project builds with `-Wall -Wextra -Wpedantic -Wshadow -Wconversion`, and CI treats warnings as errors.
-- **Formatting:** follow `.clang-format`. To format only the lines you changed:
+- **Formatting:** follow `.clang-format` (4-space indentation, no tabs, 110 columns, namespace contents indented). CI rejects changed lines that are not formatted. To format only the lines you changed:
 
 ```bash
 git clang-format main
+```
+
+Or format whole files:
+
+```bash
+clang-format -i src/*.cpp src/*/*.hpp src/*/*.cpp tests/*.cpp
 ```
 
 - **Naming:** types in `PascalCase` (`HttpCache`), functions and variables in `snake_case` (`parse_cache_control`), private members with a trailing `_` (`buffer_`), constants prefixed with `k` (`kViaToken`).
@@ -74,7 +82,7 @@ git clang-format main
 - Every bug fix should come with a test that fails without the fix.
 - New features in `http/` or `cache/` need unit tests in the matching `tests/` file. A new test file must be added to `proxy_tests` in `CMakeLists.txt`.
 - Use one Catch2 tag per module (`[parser]`, `[url]`, `[http-cache]`, ...).
-- Changes to network behaviour (`proxy/`) should be checked with the smoke test; when practical, extend `scripts/smoke_test.sh` with the new case.
+- Changes to network behaviour (`proxy/`) should be checked with the smoke and integration tests; when practical, add the new case to `tests/test_proxy.cpp` or `scripts/integration_test.sh`.
 - Run the tests with sanitizers before opening a PR.
 
 ### 3. Commits
@@ -107,7 +115,8 @@ Types: `feat`, `fix`, `docs`, `test`, `refactor`, `perf`, `ci`, `build`, `chore`
 Checklist:
 
 - [ ] builds without warnings on GCC and Clang
-- [ ] `ctest` and `scripts/smoke_test.sh` pass, including with `-DPROXY_ENABLE_SANITIZERS=ON`
+- [ ] code formatted with `clang-format`
+- [ ] `ctest`, `scripts/smoke_test.sh` and `scripts/integration_test.sh` pass, including with `-DPROXY_ENABLE_SANITIZERS=ON`
 - [ ] new tests cover the change
 - [ ] documentation updated (README, `docs/`, `--help`) for user-visible changes
 

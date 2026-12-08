@@ -12,14 +12,20 @@ As correções de segurança são direcionadas ao código mais recente da branch
 
 O endereço padrão de escuta é `127.0.0.1:8080`, limitando o acesso à própria máquina. Alterar o endereço de bind para `0.0.0.0` ou outra interface acessível externamente pode expor o proxy a todos os hosts que consigam alcançar essa interface.
 
-Atualmente, o proxy não possui:
+O proxy oferece, tudo desativado por padrão:
 
-- Autenticação de clientes.
-- Lista de controle de acesso por usuário ou endereço IP.
-- Autorização por cliente, cotas ou limitação de taxa.
-- Terminação TLS na conexão entre cliente e proxy.
+- Autenticação HTTP Basic no proxy contra um arquivo estático `usuario:senha` (`--auth-file`).
+- Lista de endereços/redes IP de clientes permitidos (`--allow-clients`).
+- Limite de conexões simultâneas por cliente (`--max-connections-per-client`).
+- Timeout de headers da requisição contra clientes *slowloris* (`--header-timeout`, 15 s por padrão, sempre ativo).
 
-Qualquer pessoa capaz de se conectar a um listener exposto pode enviar requisições através do proxy. Não o exponha diretamente à internet pública ou a uma rede não confiável.
+Ele não possui:
+
+- Terminação TLS na conexão entre cliente e proxy, então as credenciais Basic trafegam em base64, na prática em texto claro.
+- Autorização por usuário, cotas ou limitação de taxa de requisições.
+- Senhas com hash ou recarga do arquivo de credenciais; o arquivo é lido uma vez na inicialização e mantido em memória.
+
+Sem `--auth-file` e `--allow-clients`, qualquer pessoa capaz de se conectar a um listener exposto pode enviar requisições através do proxy. Mesmo com eles, não o exponha diretamente à internet pública ou a uma rede não confiável.
 
 ## Restrições de CONNECT
 
@@ -33,7 +39,14 @@ A restrição de portas não é uma lista de destinos permitidos: ela não restr
 
 `--allow-hosts` limita o encaminhamento e o CONNECT aos hosts listados (`*.example.com` cobre subdomínios). `--block-private` recusa destinos cujos endereços resolvidos sejam de loopback, privados, link-local (incluindo os metadados de nuvem em `169.254.169.254`), CGNAT, multicast ou não públicos de outra forma; a verificação acontece após a resolução DNS e o proxy só conecta nos endereços aprovados, o que mitiga *server-side request forgery* (SSRF) contra serviços internos. As duas opções vêm desativadas por padrão. Elas complementam, e não substituem, regras de firewall de saída ou uma rede isolada.
 
-Clientes além de `--max-connections` recebem `503 Service Unavailable`; no máximo 64 dessas respostas ficam em andamento ao mesmo tempo, e conexões adicionais são fechadas imediatamente.
+Clientes além de `--max-connections` ou `--max-connections-per-client` recebem `503 Service Unavailable`, e clientes fora de `--allow-clients` recebem `403 Forbidden`, antes de qualquer requisição ser lida; no máximo 64 dessas respostas ficam em andamento ao mesmo tempo, e conexões adicionais são fechadas imediatamente.
+
+## Autenticação
+
+Com `--auth-file`, toda requisição encaminhada e todo CONNECT precisam de credenciais `Proxy-Authorization: Basic` válidas (`407` caso contrário). O header é removido antes do encaminhamento. A verificação leva o mesmo tempo independentemente de onde as credenciais enviadas diferem e percorre todas as entradas, então o tempo não revela qual entrada correspondeu. As falhas são registradas no log com o endereço do cliente e contadas em `auth_failures`.
+
+- Deixe o arquivo de credenciais legível só pelo usuário que executa o proxy (`chmod 600`) e não reutilize essas senhas em outros lugares.
+- Credenciais Basic podem ser lidas por quem observar o tráfego entre cliente e proxy; use em redes confiáveis ou dentro de um transporte protegido (VPN, túnel SSH).
 
 Depois que o túnel é estabelecido, o proxy retransmite os bytes e não inspeciona nem armazena em cache o tráfego criptografado da aplicação.
 
@@ -42,7 +55,7 @@ Depois que o túnel é estabelecido, o proxy retransmite os bytes e não inspeci
 - O encaminhamento HTTP comum não é criptografado entre o cliente e este proxy. Utilize uma rede confiável ou uma camada de transporte protegida quando essa conexão atravessar uma fronteira de rede.
 - As respostas em cache são mantidas na memória do processo. O cache é compartilhado entre os clientes deste proxy; o armazenamento segue as regras implementadas para caches compartilhados, incluindo restrições para `private`, `no-store`, requisições autenticadas, `Set-Cookie` e `Vary: *`.
 - Não trate o cache como uma fronteira de confidencialidade entre usuários mutuamente não confiáveis. Não habilite acesso público sem revisar os dados que podem passar pelo proxy.
-- O endpoint `/__proxy/stats` não possui autenticação. Ele fornece contadores operacionais e estatísticas do cache a qualquer cliente capaz de alcançar o listener. A resposta utiliza `Cache-Control: no-store`.
+- O endpoint `/__proxy/stats` fornece contadores operacionais e estatísticas do cache. Sem `--auth-file` ele é público (`--stats on`); com `--auth-file` ele exige as mesmas credenciais por padrão (`--stats auth`, `401` caso contrário). `--stats off` o desativa. A resposta utiliza `Cache-Control: no-store`.
 - Os logs de acesso incluem o endpoint do cliente, método e URL da requisição, status da resposta, tamanho da resposta, resultado do cache e tempo decorrido. URLs podem conter informações sensíveis; proteja os logs adequadamente.
 
 ## Parser e limites de recursos
@@ -56,7 +69,7 @@ O cache possui capacidade total e tamanho máximo por objeto configuráveis. Os 
 ## Lista de verificação de implantação
 
 - Mantenha o listener em `127.0.0.1`, a menos que o acesso remoto seja explicitamente necessário.
-- Se o acesso remoto for necessário, coloque o proxy atrás de uma fronteira de rede confiável e aplique autenticação, autorização e controles de acesso à rede externamente.
+- Se o acesso remoto for necessário, ative `--auth-file`, `--allow-clients` e `--max-connections-per-client`, e ainda assim coloque o proxy atrás de uma fronteira de rede confiável com controles de acesso à rede.
 - Ative `--block-private`, e `--allow-hosts` quando o conjunto de destinos for conhecido, em qualquer listener alcançável por clientes não confiáveis.
 - Restrinja também o tráfego de saída com regras de firewall; `--connect-ports` sozinho não é uma lista de hosts/IPs permitidos.
 - Mantenha a restrição padrão da porta CONNECT, a menos que outras portas sejam necessárias.

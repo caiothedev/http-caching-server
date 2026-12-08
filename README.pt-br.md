@@ -39,11 +39,15 @@ Um servidor proxy HTTP com sistema de cache desenvolvido em C++ como projeto de 
 - Keep-alive com o cliente, `Expect: 100-continue`, remoção de headers *hop-by-hop*, `Via`, detecção de loop
 - Limites de conexões simultâneas de clientes (incluindo túneis CONNECT) e de tamanho por corpo, com orçamento agregado de 128 MiB para corpos em trânsito; clientes acima do limite recebem `503 Service Unavailable` com `Retry-After`
 - Política de acesso a destinos: lista de hosts permitidos (`--allow-hosts`, com curingas `*.example.com`) e recusa opcional de endereços de loopback/privados/link-local após a resolução DNS (`--block-private`), tanto no encaminhamento quanto no CONNECT
+- Controle de acesso de clientes: lista de endereços/redes permitidos (`--allow-clients`, ex.: `10.0.0.0/8,::1`; os demais recebem `403`) e limite de conexões por cliente (`--max-connections-per-client`, `503` acima dele)
+- **Autenticação no proxy**: `Proxy-Authorization: Basic` conferido contra um arquivo `usuario:senha` (`--auth-file`); credenciais ausentes ou erradas recebem `407 Proxy Authentication Required`, tanto no encaminhamento quanto no CONNECT
+- Timeout de headers da requisição (`--header-timeout`): um cliente que envia os headers aos poucos (*slowloris*) recebe `408` e uma conexão que não envia nada é fechada, então sockets ociosos não seguram as vagas de conexão
+- Respostas grandes (inclusive hits do cache) são escritas em blocos de 64 KiB, então um cliente lento que continua lendo não é cortado pelo timeout de inatividade, e um que para de ler é
 - Um cliente que desconecta enquanto a origem ainda responde cancela a troca com a origem
 - Erros de `accept` como `EMFILE` são repetidos com *backoff* exponencial em vez de entrar em loop
 - Prazos separados de duração total e de inatividade para trocas com a origem, além de timeouts de cliente ocioso e de túnel
 - Encerramento gracioso via SIGINT/SIGTERM: interromper o aceite de novos clientes, concluir respostas HTTP em andamento e fechar túneis CONNECT ativos
-- Endpoint de estatísticas: `GET /__proxy/stats` (JSON)
+- Endpoint de estatísticas: `GET /__proxy/stats` (JSON), público, desligado ou protegido por senha (`--stats on|off|auth`; protegido por padrão quando `--auth-file` é usado)
 
 ## Build
 
@@ -59,7 +63,8 @@ Compilar e rodar os testes:
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
 ctest --test-dir build --output-on-failure
-scripts/smoke_test.sh build/http_proxy   # teste ponta a ponta
+scripts/smoke_test.sh build/http_proxy         # teste ponta a ponta
+scripts/integration_test.sh build/http_proxy   # revalidação, Vary, CONNECT, timeouts, autenticação...
 ```
 
 Build com AddressSanitizer/UBSan (recomendado durante o desenvolvimento):
@@ -86,20 +91,35 @@ curl -x http://127.0.0.1:8080 https://example.com/
 curl http://127.0.0.1:8080/__proxy/stats
 ```
 
-Execute `./build/http_proxy --help` para ver todas as opções. Por padrão o proxy escuta só em `127.0.0.1`. Use `--listen 0.0.0.0` com cuidado: um proxy aberto pode ser usado por qualquer pessoa da rede. Ao expô-lo, combine `--allow-hosts` e/ou `--block-private` com regras de firewall.
+Com autenticação e restrição de clientes:
+
+```bash
+printf 'alice:s3cret\n' > users.txt
+./build/http_proxy --listen 0.0.0.0 --auth-file users.txt \
+  --allow-clients 192.168.0.0/16,127.0.0.1 --max-connections-per-client 4 --block-private
+
+curl -x http://127.0.0.1:8080 -U alice:s3cret http://example.com/   # credenciais do proxy
+curl -u alice:s3cret http://127.0.0.1:8080/__proxy/stats            # estatísticas protegidas
+```
+
+Execute `./build/http_proxy --help` para ver todas as opções. Por padrão o proxy escuta só em `127.0.0.1`. Use `--listen 0.0.0.0` com cuidado: um proxy aberto pode ser usado por qualquer pessoa da rede. Ao expô-lo, exija credenciais (`--auth-file`), restrinja clientes (`--allow-clients`) e destinos (`--allow-hosts`, `--block-private`) e adicione regras de firewall. Credenciais Basic trafegam sem criptografia entre cliente e proxy, então use-as só em redes confiáveis.
 
 ## Arquitetura
 
 ```
 src/
 ├── main.cpp              # CLI, io_context + pool de threads, sinais
-├── util/                 # strings, logger thread-safe
+├── util/                 # strings, base64, logger thread-safe
 ├── http/                 # mensagens, parser incremental, URLs, datas HTTP
 ├── cache/                # LruCache<K,V>, Cache-Control, política RFC 9111 (HttpCache)
 └── proxy/
-    ├── server            # acceptor; cada conexão ganha seu próprio strand
+    ├── config            # opções de linha de comando
+    ├── access            # políticas de destino e de clientes (hosts, endereços privados, redes)
+    ├── auth              # credenciais Basic (--auth-file)
+    ├── server            # acceptor, limites de conexão; cada conexão ganha seu próprio strand
     ├── session           # ciclo de vida de uma conexão de cliente
     ├── upstream          # uma troca request/response com a origem
+    ├── upstream_pool     # conexões keep-alive ociosas com as origens
     ├── tunnel            # relay de bytes do CONNECT
     └── deadline.hpp      # watchdog de timeout baseado em steady_timer
 tests/                    # testes unitários Catch2 e testes de integração do proxy no mesmo processo
@@ -115,7 +135,7 @@ O `HttpCache` é compartilhado entre threads e protegido por mutex. Todo o resto
 - [Arquitetura](docs/ARCHITECTURE.pt-br.md): camadas, modelo de concorrência, ciclo de vida de uma requisição, parser, política de cache e timeouts
 - [Como contribuir](CONTRIBUTING.pt-br.md): padrões de código, testes, commits e pull requests
 
-O [CI](.github/workflows/ci.yml) compila com GCC e Clang (Release e Debug com ASan/UBSan), roda os testes unitários e o smoke test em todo push na `main` e em todo pull request.
+O [CI](.github/workflows/ci.yml) compila com GCC e Clang (Release e Debug com ASan/UBSan), verifica a formatação das linhas alteradas com `clang-format` e roda os testes unitários, o smoke test e o teste de integração em todo push na `main` e em todo pull request.
 
 by caiothedev<br />
 #http #server #c++ #proxy #cache
